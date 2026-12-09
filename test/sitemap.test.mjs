@@ -107,6 +107,20 @@ test('strips robots.txt inline comments before parsing sitemap declarations', as
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/declared']);
 });
 
+test('treats robots.txt 204 as empty and checks the fallback sitemap completely', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response(null,204);
+    if(url.pathname==='/sitemap.xml') return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'complete');
+  assert.deepEqual(found.warnings,[]);
+  assert.deepEqual(calls,['/robots.txt','/sitemap.xml']);
+});
+
 test('parses robots.txt sitemap declarations separated by bare carriage returns', async () => {
   const calls=[];
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{

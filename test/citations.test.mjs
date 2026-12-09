@@ -90,6 +90,22 @@ test('multiple anchors reuse one document request and get independent verdicts',
   assert.deepEqual(rows.map(row => row.state), ['ok','ok','broken','unknown','unknown']);
 });
 
+test('heading discovery excludes legacy named anchors reserved for all mode', async t => {
+  const body='<h2><a name="legacy"></a>Heading</h2>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, {headers:{'content-type':'text/html'}}));
+  const citation=new URL('/guide',origin);
+  const headings=new Set();
+  await inspectDocument([citation],origin,{anchorSink:headings,anchorMode:'headings'});
+  assert.deepEqual([...headings],[]);
+
+  const all=new Set();
+  await inspectDocument([citation],origin,{anchorSink:all,anchorMode:'all'});
+  assert.deepEqual([...all],['legacy']);
+
+  const explicit=await inspectDocument([new URL('/guide#legacy',origin)],origin);
+  assert.equal(explicit[0].state,'ok');
+});
+
 test('anchors use the HTTP charset; an unsupported charset is inconclusive', async t => {
   let charset = 'windows-1252';
   t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from('<h1 id="café">Guide</h1>', 'latin1'),

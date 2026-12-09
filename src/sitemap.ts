@@ -244,7 +244,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         }
         catch (error) { coverage = 'partial'; warn(error instanceof Error ? error.message : 'invalid sitemap directive'); }
       }
-    } else if (robots.status !== 404) {
+    } else if (robots.status !== 204 && robots.status !== 404) {
       coverage = 'partial';
       warn('robots.txt returned HTTP ' + robots.status + '; only the fallback sitemap can be checked');
     }

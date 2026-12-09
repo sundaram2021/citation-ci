@@ -5,7 +5,7 @@ import { inventory } from './inventory.ts';
 import { discover } from './discover.ts';
 import { previewForCommit } from './vercel.ts';
 import { discoverSitemap } from './sitemap.ts';
-import type { Source } from './check.ts';
+import type { Finding, Source } from './check.ts';
 
 const usage = 'node src/cli.ts --production ORIGIN (--preview ORIGIN | --vercel-project ID --commit SHA) (--file citations.csv | --source-repo OWNER/REPO [--source-path PATH] | --auto-discover) [--anchors none|headings|all] [--max-pages NUMBER] [--concurrency NUMBER] [--include-path GLOB] [--exclude-path GLOB] [--json]';
 
@@ -93,6 +93,7 @@ async function main() {
   const rows: { path: string; count: number; engines: string[]; sources?: Source[]; verdict: ReturnType<typeof verdict>;
     production: string; preview: string }[] = [];
   const documents = new Map<string, number[]>();
+  let inspectedComparisonGroups = 0;
   for (const [index, citation] of citations.entries()) {
     const key = citation.url.href.split('#', 1)[0];
     const indexes = documents.get(key);
@@ -105,10 +106,16 @@ async function main() {
       const urls = indexes.map(i => citations[i].url);
       const missingProductionBaselines = Boolean(autoDiscovery && indexes.every(i =>
         !autoDiscovery!.baseline.has(citations[i].url.href)));
-      const previewFindings = missingProductionBaselines ? Promise.resolve(indexes.map(() => ({
-        state: 'unknown' as const,
-        detail: 'preview inspection skipped because production discovery baseline is missing'
-      }))) : inspectDocument(urls, preview, previewPolicy);
+      let previewFindings: Promise<Finding[]>;
+      if (missingProductionBaselines) {
+        previewFindings = Promise.resolve(indexes.map(() => ({
+          state: 'unknown' as const,
+          detail: 'preview inspection skipped because production discovery baseline is missing'
+        })));
+      } else {
+        inspectedComparisonGroups++;
+        previewFindings = inspectDocument(urls, preview, previewPolicy);
+      }
       const [live, next] = await Promise.all([
         autoDiscovery ? Promise.resolve(indexes.map(i => autoDiscovery!.baseline.get(citations[i].url.href) ??
           { state: 'unknown' as const, detail: 'missing production discovery baseline' })) : inspectDocument(urls, production, policy),
@@ -164,7 +171,7 @@ async function main() {
   }
   const discoveryComplete = !autoDiscovery || autoDiscovery.coverage === 'complete';
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,
-    `comparison-complete=true\ndiscovery-complete=${discoveryComplete}\n`);
+    `comparison-complete=${inspectedComparisonGroups > 0}\ndiscovery-complete=${discoveryComplete}\n`);
   if (process.env.GITHUB_ACTIONS && (regressions || unknown)) {
     const escapeCommand = (s: string) => s.replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A');
     console.error('::warning title=Published link check::'+summary+' — see the job summary for details.');

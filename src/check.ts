@@ -23,8 +23,9 @@ function anchorIds(html: string, mode: 'headings' | 'all' = 'all') {
     const heading = inHeading || ('tagName' in node && /^h[1-6]$/.test(node.tagName));
     if ('attrs' in node) {
       for (const attr of node.attrs) {
-        if (attr.value && (mode === 'all' || heading) &&
-            (attr.name === 'id' || (node.tagName === 'a' && attr.name === 'name'))) ids.add(attr.value);
+        const headingId = attr.name === 'id' && (mode === 'all' || heading);
+        const legacyNamedAnchor = mode === 'all' && node.tagName === 'a' && attr.name === 'name';
+        if (attr.value && (headingId || legacyNamedAnchor)) ids.add(attr.value);
       }
     }
     if ('childNodes' in node) for (let i = node.childNodes.length - 1; i >= 0; i--)
@@ -117,13 +118,18 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
         let ids: Set<string> | undefined;
         let htmlError: Finding | undefined;
         const hashes = citations.map(url => overrideHash ?? url.hash);
-        const requireTopAnchor = policy.verifyTopAnchor && overrideHash === undefined;
+        const requiresTopAnchor = (citation: URL) => policy.verifyTopAnchor &&
+          citation.hash.toLowerCase() === '#top' &&
+          (overrideHash === undefined || overrideHash.toLowerCase() === '#top');
         let explicitLandingAnchor: string | undefined;
         if (overrideHash !== undefined) {
           try { explicitLandingAnchor = decodeURIComponent(overrideHash.slice(1)); }
           catch { explicitLandingAnchor = ''; }
         }
-        const needsIds = hashes.some(hash => hash && (requireTopAnchor || hash.toLowerCase() !== '#top') && !hash.includes(':~:'));
+        const needsIds = citations.some((citation, index) => {
+          const hash = hashes[index];
+          return Boolean(hash && (requiresTopAnchor(citation) || hash.toLowerCase() !== '#top') && !hash.includes(':~:'));
+        });
         if (html && (needsIds || policy.errorPageMarker || policy.anchorSink)) {
           try {
             const body = await readHtml(res);
@@ -158,7 +164,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
             if (!html || hash.includes(':~:')) return {state: 'unknown', detail: 'unsupported fragment type'};
             let id: string;
             try { id = decodeURIComponent(hash.slice(1)); } catch { return {state: 'unknown', detail: 'invalid encoded fragment'}; }
-            if (id.toLowerCase() !== 'top' || requireTopAnchor) {
+            if (id.toLowerCase() !== 'top' || requiresTopAnchor(citation)) {
               if (htmlError) return htmlError;
               if (!knownAnchor && !ids?.has(id)) return {state: 'broken', detail: 'missing HTML anchor'};
             }

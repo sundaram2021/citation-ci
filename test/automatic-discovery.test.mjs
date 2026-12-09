@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {readFile} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
 
-const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false) => {
   const productionBody = topAnchor ? "'<h1 id=\"top\">Top</h1>'" : oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const sitemapBody = deadlineScenario ? '<urlset><url><loc>https://docs.test/slow</loc></url><url><loc>https://docs.test/docs/guide</loc></url></urlset>' : '<urlset><url><loc>https://docs.test/docs/guide</loc></url></urlset>';
+  const sitemapResponse = deadlineBeforeFirstPage ? `return new Promise(resolve=>setTimeout(()=>resolve(new Response(${JSON.stringify(sitemapBody)})),1100));` : `return new Response(${JSON.stringify(sitemapBody)});`;
   const slowRoute = deadlineScenario ? `
       if(url.origin==='https://docs.test'&&url.pathname==='/slow') return new Promise((_resolve,reject)=>{
         const timer=setTimeout(()=>reject(new Error('slow fixture did not time out')),2000);
@@ -16,7 +19,7 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
     globalThis.fetch=async (input,options={})=>{
       const url=new URL(input); hits.push(url.origin+url.pathname);
       if(url.origin==='https://docs.test'&&url.pathname==='/robots.txt') return new Response('Sitemap: /sitemap.xml');
-      if(url.origin==='https://docs.test'&&url.pathname==='/sitemap.xml') return new Response(${JSON.stringify(sitemapBody)});
+      if(url.origin==='https://docs.test'&&url.pathname==='/sitemap.xml') {${sitemapResponse}}
       ${slowRoute}
       if(url.origin==='https://docs.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response(null,{status:302,headers:{location:'/docs'}})" : fragmentRedirect ? "new Response(null,{status:302,headers:{location:'/docs#api-keys'}})" : `new Response(${productionBody},{headers:{'content-type':'text/html'}})`};
       if(url.origin==='https://docs.test'&&url.pathname==='/docs'&&(${parentRedirect}||${fragmentRedirect})) return new Response(${fragmentRedirect ? "'<h2 id=\"api-keys\">API</h2><h2 id=\"other-section\">Other</h2>'" : "'<h2 id=\"api-keys\">API</h2>'"},{headers:{'content-type':'text/html'}});
@@ -26,7 +29,8 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
     };
     process.on('exit',()=>process.stdout.write('\\nHITS:'+JSON.stringify(hits)+'\\n'));`;
   const init='data:text/javascript;base64,'+Buffer.from(transport).toString('base64');
-  return spawnSync(process.execPath,['--import',init,'src/cli.ts','--production','https://docs.test','--preview','https://preview.test',...args],{encoding:'utf8'});
+  return spawnSync(process.execPath,['--import',init,'src/cli.ts','--production','https://docs.test','--preview','https://preview.test',...args],
+    {encoding:'utf8',env:outputFile?{...process.env,GITHUB_OUTPUT:outputFile}:process.env});
 };
 
 test('auto discovery catches a removed heading and reuses the production page response',()=>{
@@ -62,6 +66,14 @@ test('page-only automatic checks preserve the browser fallback for preview redir
   assert.equal(data.rows[0].verdict,'pass');
 });
 
+test('a #top redirect preserves page fallback but still checks discovered #top anchors',()=>{
+  const result=run(['--auto-discover','--anchors','all','--json'],false,false,false,false,false,true,true);
+  assert.equal(result.status,1,result.stderr+'\n'+result.stdout);
+  const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
+  assert.equal(data.rows.find(row=>row.path==='/docs/guide').verdict,'pass');
+  assert.equal(data.rows.find(row=>row.path==='/docs/guide#top').verdict,'regression');
+});
+
 test('marks a discovered fragment inconclusive when production only inherits it from an undeclared parent redirect',()=>{
   const result=run(['--auto-discover','--json'],false,true);
   assert.equal(result.status,2,result.stderr);
@@ -74,16 +86,45 @@ test('marks a discovered fragment inconclusive when production only inherits it 
   assert.equal(hits.filter(path=>path==='https://docs.test/docs/guide').length,1);
 });
 
-test('skips preview requests for pages that discovery could not inspect before its deadline',()=>{
-  const result=run(['--auto-discover','--discovery-timeout','1000','--concurrency','1','--json'],false,false,true);
-  assert.equal(result.status,2,result.stderr);
-  const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
-  const data=JSON.parse(jsonText);
-  const hits=JSON.parse(hitsLine.trim());
-  const uninspected=data.rows.find(row=>row.path==='/docs/guide');
-  assert.equal(uninspected.verdict,'inconclusive');
-  assert.match(uninspected.preview,/preview inspection skipped/);
-  assert.equal(hits.filter(path=>path==='https://preview.test/docs/guide').length,0);
+test('skips preview for a late page but retains completion when another group was inspected',async()=>{
+  const outputDir=await mkdtemp(join(tmpdir(),'citation-ci-output-'));
+  try {
+    const outputFile=join(outputDir,'github-output');
+    const result=run(['--auto-discover','--discovery-timeout','1000','--concurrency','1','--json'],false,false,true,false,false,false,false,outputFile);
+    assert.equal(result.status,2,result.stderr);
+    const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+    const data=JSON.parse(jsonText);
+    const hits=JSON.parse(hitsLine.trim());
+    const uninspected=data.rows.find(row=>row.path==='/docs/guide');
+    assert.equal(uninspected.verdict,'inconclusive');
+    assert.match(uninspected.preview,/preview inspection skipped/);
+    assert.equal(hits.filter(path=>path==='https://preview.test/docs/guide').length,0);
+    const output=await readFile(outputFile,'utf8');
+    assert.match(output,/^comparison-complete=true$/m);
+    assert.match(output,/^discovery-complete=false$/m);
+  } finally {
+    await rm(outputDir,{recursive:true,force:true});
+  }
+});
+
+test('leaves comparison incomplete when discovery misses every production baseline',async()=>{
+  const outputDir=await mkdtemp(join(tmpdir(),'citation-ci-output-'));
+  try {
+    const outputFile=join(outputDir,'github-output');
+    const result=run(['--auto-discover','--discovery-timeout','1000','--json'],false,false,false,false,false,false,false,outputFile,true);
+    assert.equal(result.status,2,result.stderr);
+    const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+    const data=JSON.parse(jsonText);
+    const hits=JSON.parse(hitsLine.trim());
+    assert.equal(data.rows[0].verdict,'inconclusive');
+    assert.match(data.rows[0].preview,/preview inspection skipped/);
+    assert.equal(hits.filter(path=>path.startsWith('https://preview.test/')).length,0);
+    const output=await readFile(outputFile,'utf8');
+    assert.match(output,/^comparison-complete=false$/m);
+    assert.match(output,/^discovery-complete=false$/m);
+  } finally {
+    await rm(outputDir,{recursive:true,force:true});
+  }
 });
 
 test('does not generate sibling anchors for a fragment-replacing source redirect',()=>{
