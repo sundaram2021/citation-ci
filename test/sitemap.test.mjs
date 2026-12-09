@@ -107,6 +107,19 @@ test('strips robots.txt inline comments before parsing sitemap declarations', as
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/declared']);
 });
 
+test('parses robots.txt sitemap declarations separated by bare carriage returns', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('User-agent: *\rSitemap: /declared.xml\r');
+    if(url.pathname==='/declared.xml') return response('<urlset><url><loc>https://docs.example/declared</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/declared']);
+  assert.equal(found.coverage,'complete');
+  assert.deepEqual(calls,['/robots.txt','/declared.xml']);
+});
+
 test('resolves relative sitemap directives and page locations from final redirected URLs', async () => {
   const calls=[];
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{

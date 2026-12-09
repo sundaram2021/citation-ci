@@ -228,7 +228,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     const { response: robots, url: finalRobotsUrl } = await getSameOrigin(robotsUrl, origin, deadline, options.requestTimeout, get);
     if (robots.status === 200) {
       const text = new TextDecoder().decode(await bodyBytes(robots));
-      const lines = text.split(/\r?\n/, MAX_ROBOTS_LINES + 1);
+      const lines = text.split(/\r\n?|\n/, MAX_ROBOTS_LINES + 1);
       if (lines.length > MAX_ROBOTS_LINES) { coverage = 'partial'; warn('robots.txt line limit reached'); }
       for (const line of lines.slice(0, MAX_ROBOTS_LINES)) {
         const match = /^\s*sitemap\s*:\s*(.*?)\s*$/i.exec(line.split('#', 1)[0]);
