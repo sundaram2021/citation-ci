@@ -3,13 +3,21 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 
-const run = (args, oversizedHtml = false, parentRedirect = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false) => {
   const productionBody = oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
+  const sitemapBody = deadlineScenario ? '<urlset><url><loc>https://docs.test/slow</loc></url><url><loc>https://docs.test/docs/guide</loc></url></urlset>' : '<urlset><url><loc>https://docs.test/docs/guide</loc></url></urlset>';
+  const slowRoute = deadlineScenario ? `
+      if(url.origin==='https://docs.test'&&url.pathname==='/slow') return new Promise((_resolve,reject)=>{
+        const timer=setTimeout(()=>reject(new Error('slow fixture did not time out')),2000);
+        if(options.signal?.aborted) { clearTimeout(timer); return reject(options.signal.reason); }
+        options.signal?.addEventListener('abort',()=>{clearTimeout(timer);reject(options.signal.reason);},{once:true});
+      });` : '';
   const transport = `const hits=[];
     globalThis.fetch=async (input,options={})=>{
       const url=new URL(input); hits.push(url.origin+url.pathname);
       if(url.origin==='https://docs.test'&&url.pathname==='/robots.txt') return new Response('Sitemap: /sitemap.xml');
-      if(url.origin==='https://docs.test'&&url.pathname==='/sitemap.xml') return new Response('<urlset><url><loc>https://docs.test/docs/guide</loc></url></urlset>');
+      if(url.origin==='https://docs.test'&&url.pathname==='/sitemap.xml') return new Response(${JSON.stringify(sitemapBody)});
+      ${slowRoute}
       if(url.origin==='https://docs.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response(null,{status:302,headers:{location:'/docs'}})" : `new Response(${productionBody},{headers:{'content-type':'text/html'}})`};
       if(url.origin==='https://docs.test'&&url.pathname==='/docs'&&${parentRedirect}) return new Response('<h2 id="api-keys">API</h2>',{headers:{'content-type':'text/html'}});
       if(url.origin==='https://preview.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response('',{status:404})" : "new Response('<h2 id=\"missing\">API</h2><div id=\"generated-widget\"></div>',{headers:{'content-type':'text/html'}})"};
@@ -46,6 +54,18 @@ test('marks a discovered fragment inconclusive when production only inherits it 
   assert.equal(anchor.verdict,'inconclusive');
   assert.match(anchor.production,/parent page inherits cited anchor/);
   assert.equal(hits.filter(path=>path==='https://docs.test/docs/guide').length,1);
+});
+
+test('skips preview requests for pages that discovery could not inspect before its deadline',()=>{
+  const result=run(['--auto-discover','--discovery-timeout','1000','--concurrency','1','--json'],false,false,true);
+  assert.equal(result.status,2,result.stderr);
+  const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+  const data=JSON.parse(jsonText);
+  const hits=JSON.parse(hitsLine.trim());
+  const uninspected=data.rows.find(row=>row.path==='/docs/guide');
+  assert.equal(uninspected.verdict,'inconclusive');
+  assert.match(uninspected.preview,/preview inspection skipped/);
+  assert.equal(hits.filter(path=>path==='https://preview.test/docs/guide').length,0);
 });
 
 test('automatic discovery validates limits and rejects combining inventory providers',()=>{

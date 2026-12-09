@@ -99,10 +99,16 @@ async function main() {
   async function worker() {
     for (const indexes of pending) {
       const urls = indexes.map(i => citations[i].url);
+      const missingProductionBaselines = Boolean(autoDiscovery && indexes.every(i =>
+        !autoDiscovery!.baseline.has(citations[i].url.href)));
+      const previewFindings = missingProductionBaselines ? Promise.resolve(indexes.map(() => ({
+        state: 'unknown' as const,
+        detail: 'preview inspection skipped because production discovery baseline is missing'
+      }))) : inspectDocument(urls, preview, previewPolicy);
       const [live, next] = await Promise.all([
         autoDiscovery ? Promise.resolve(indexes.map(i => autoDiscovery!.baseline.get(citations[i].url.href) ??
           { state: 'unknown' as const, detail: 'missing production discovery baseline' })) : inspectDocument(urls, production, policy),
-        inspectDocument(urls, preview, previewPolicy)
+        previewFindings
       ]);
       for (const [position, index] of indexes.entries()) {
         const {url, count, engines} = citations[index];

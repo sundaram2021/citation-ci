@@ -73,6 +73,60 @@ test('strips robots.txt inline comments before parsing sitemap declarations', as
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/declared']);
 });
 
+test('resolves relative sitemap directives and page locations from final redirected URLs', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('',302,{location:'/meta/robots.txt'});
+    if(url.pathname==='/meta/robots.txt') return response('Sitemap: ../maps/sitemap.xml');
+    if(url.pathname==='/maps/sitemap.xml') return response('',301,{location:'/generated/weekly/sitemap.xml'});
+    if(url.pathname==='/generated/weekly/sitemap.xml')
+      return response('<urlset><url><loc>pages/a</loc></url><url><loc>../b</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/generated/weekly/pages/a','/generated/b']);
+  assert.equal(found.coverage,'complete');
+  assert.deepEqual(calls,['/robots.txt','/meta/robots.txt','/maps/sitemap.xml','/generated/weekly/sitemap.xml']);
+});
+
+test('deduplicates robots and index sitemap references before applying the document cap', async () => {
+  const pages='<urlset><url><loc>https://docs.example/one</loc></url></urlset>';
+  const robotsRun=await discoverSitemap(origin,{...defaults,maxDocuments:2},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /one.xml\n'.repeat(20)+'Sitemap: /two.xml');
+    if(url.pathname==='/one.xml'||url.pathname==='/two.xml') return response(pages.replace('/one</loc>','/'+url.pathname.slice(1,-4)+'</loc>'));
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.equal(robotsRun.sitemapDocuments,2);
+  assert.equal(robotsRun.pages,2);
+  assert.equal(robotsRun.coverage,'complete');
+
+  const repeated=`<sitemap><loc>https://docs.example/one.xml</loc></sitemap>`.repeat(20);
+  const indexRun=await discoverSitemap(origin,{...defaults,maxDocuments:3},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
+    if(url.pathname==='/index.xml') return response('<sitemapindex>'+repeated+'<sitemap><loc>https://docs.example/two.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/one.xml') return response(pages);
+    if(url.pathname==='/two.xml') return response(pages.replace('/one</loc>','/two</loc>'));
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.equal(indexRun.sitemapDocuments,3);
+  assert.equal(indexRun.pages,2);
+  assert.equal(indexRun.coverage,'complete');
+});
+
+test('escapes control characters in untrusted discovery diagnostics', async () => {
+  await assert.rejects(discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('',404);
+    throw new Error('network failure\n::error::file=workflow-command');
+  }),error=>{
+    assert.doesNotMatch(error.message,/\r|\n/);
+    assert.match(error.message,/\\u000a::error::file=workflow-command/);
+    return true;
+  });
+});
+
 test('matches adversarial wildcard patterns with bounded glob logic and rejects oversized filters before requests', async () => {
   const longPath='/docs/'+('a'.repeat(2000))+'z';
   const xml=`<urlset><url><loc>https://docs.example/ok</loc></url><url><loc>https://docs.example${longPath}</loc></url></urlset>`;
