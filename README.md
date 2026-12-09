@@ -22,11 +22,11 @@ The Action accepts the same configuration:
     mode: enforce
 ```
 
-Automatic discovery reads `robots.txt` sitemap directives, or falls back to `/sitemap.xml` when none are present. It follows nested sitemap indexes, accepts gzip sitemap bodies, keeps only URLs on the configured production origin, and deduplicates exact normalized URLs. The default `headings` anchor mode adds static IDs on semantic headings and their descendants. `all` adds any non-empty element ID and legacy named anchor. `none` checks only sitemap pages. JavaScript-generated anchors are not discovered.
+Automatic discovery reads `robots.txt` sitemap directives, or falls back to `/sitemap.xml` when no directive yields a usable same-origin sitemap URL. It follows nested sitemap indexes, accepts gzip sitemap bodies, keeps only URLs on the configured production origin, and deduplicates exact normalized URLs. The default `headings` anchor mode adds static IDs on semantic headings and their descendants. `all` adds any non-empty element ID and legacy named anchor. `none` checks only sitemap pages. JavaScript-generated anchors are not discovered.
 
 Path filters match the URL pathname only. `*` matches any sequence, including `/`; includes are an allowlist when supplied, and excludes take precedence. Queries are preserved and are not matched by these filters. At most 50 include and exclude patterns may be supplied together, and each pattern is limited to 256 characters. Defaults cap discovery at 1,000 pages, 200 anchors per page, 100,000 total anchors, 1,000 sitemap documents, a nesting depth of 10, four concurrent requests, a 10-second request timeout, and a five-minute discovery deadline. `robots.txt` parsing stops after 10,000 lines. Each sitemap response is limited to 8 MiB, with gzip expansion separately limited to 16 MiB; XML nesting is limited to 256 elements, and each document retains at most 10,000 locations. Individual URLs are capped at 8,192 characters and generated anchors at 2,048 characters. The retained page URLs and full generated anchor-target URLs are each limited to 8 MiB. Reaching a discovery limit marks coverage partial. Options include `--include-path`, `--exclude-path`, `--max-pages`, `--max-anchors-per-page`, `--max-depth`, `--concurrency` (1–16), `--request-timeout`, and `--discovery-timeout`; repeat the path options to supply several patterns.
 
-Discovery rejects cross-origin sitemap entries and redirects, and reports partial coverage. In enforce mode, a partial discovery fails closed. In report mode, it surfaces the partial-coverage warning without blocking a completed comparison. A missing or invalid sitemap fails the check rather than being presented as a complete scan. This first automatic-discovery implementation does not yet crawl HTML when a site has no usable sitemap. It discovers published production pages and anchors, not external citations; GitHub-wide reference search and persistent JSON inventories are not part of this release.
+Discovery rejects cross-origin sitemap entries and redirects, and reports partial coverage. In enforce mode, partial discovery fails closed. In report mode, the Action can pass after a completed comparison, but the job summary reports partial coverage and `discovery-complete` remains `false`. If no usable sitemap or eligible page is found, discovery fails rather than reporting a complete scan. This first automatic-discovery implementation does not yet crawl HTML when a site has no usable sitemap. It discovers published production pages and anchors, not external citations; GitHub-wide reference search and persistent JSON inventories are not part of this release.
 
 ### Bounded discovery validation
 
@@ -127,9 +127,10 @@ Choose a case-sensitive literal unique to the raw HTML of your error template. W
 
 | Run result | CLI exit | `mode: enforce` | `mode: report` |
 | --- | --- | --- | --- |
-| All links are `pass`, `fixed`, or `pre-existing` | `0` | Pass | Pass |
+| All links are `pass`, `fixed`, or `pre-existing`; if enabled, discovery is complete | `0` | Pass | Pass |
 | At least one `regression`, even if other links are `inconclusive` | `1` | Fail | Pass with findings |
 | At least one `inconclusive`, no regressions | `2` | Fail | Pass with findings |
+| Automatic discovery is partial, even if checked links have no findings | `2` | Fail | Pass after a completed comparison; summary warns and `discovery-complete=false` |
 | The checker cannot complete (for example, no matching links or no ready preview) | `2` | Fail | Fail |
 
 The action defaults to `enforce`; the example workflow sets `report` explicitly. In either mode, read the job summary for per-link findings. A failed check blocks merging only if the repository requires it.

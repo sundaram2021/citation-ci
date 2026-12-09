@@ -90,6 +90,17 @@ test('omits sitemap locations that contain child markup and marks coverage parti
   assert.match(found.warnings.join(' '),/locations contain child elements/);
 });
 
+test('marks duplicate locations in one sitemap entry malformed while retaining valid URLs', async () => {
+  const xml='<urlset><url><loc>https://docs.example/first</loc><loc>https://docs.example/second</loc></url></urlset>';
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(xml);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/first','/second']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/malformed same-namespace entry structure/);
+});
+
 test('marks same-namespace sitemap root wrappers malformed but ignores foreign extensions', async () => {
   const xml='<urlset xmlns:ext="urn:example"><ext:metadata><url><loc>https://docs.example/extension</loc></url></ext:metadata>'+
     '<wrapper><url><loc>https://docs.example/hidden</loc></url></wrapper>'+
@@ -135,6 +146,18 @@ test('ignores blank robots sitemap directives and falls back to /sitemap.xml', a
   assert.deepEqual(calls,['/robots.txt','/sitemap.xml']);
 });
 
+test('falls back when every declared robots sitemap URL is rejected', async () => {
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: https://other.example/private.xml');
+    if(url.pathname==='/sitemap.xml') return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/cross-origin/);
+});
+
 test('treats robots.txt 204 as empty and checks the fallback sitemap completely', async () => {
   const calls=[];
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
@@ -147,6 +170,28 @@ test('treats robots.txt 204 as empty and checks the fallback sitemap completely'
   assert.equal(found.coverage,'complete');
   assert.deepEqual(found.warnings,[]);
   assert.deepEqual(calls,['/robots.txt','/sitemap.xml']);
+});
+
+test('treats robots.txt 410 as empty and checks the fallback sitemap completely', async () => {
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response(null,410);
+    return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'complete');
+  assert.deepEqual(found.warnings,[]);
+});
+
+test('handles a very long malformed robots line without regex backtracking', async () => {
+  const robotsText='Sitemap'+' '.repeat(250000)+'x';
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response(robotsText);
+    return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'complete');
 });
 
 test('parses robots.txt sitemap declarations separated by bare carriage returns', async () => {
@@ -298,6 +343,16 @@ test('rejects cross-origin sitemap redirects before following them', async () =>
     if(url.pathname==='/robots.txt') return response('',404);
     return response('',302,{location:'https://private.example/sitemap.xml'});
   }),/cross-origin sitemap URL or redirect rejected/);
+});
+
+test('rejects an oversized sitemap redirect before requesting its destination', async () => {
+  const calls=[];
+  await assert.rejects(discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('',404);
+    return response('',302,{location:'/'+ 'x'.repeat(8200)});
+  }),/sitemap URL exceeds 8192 characters/);
+  assert.deepEqual(calls,['/robots.txt','/sitemap.xml']);
 });
 
 test('continues usable sitemap discovery after a declared sitemap fails', async () => {
@@ -511,6 +566,39 @@ test('decompresses an HTTP-compressed gzip sitemap file before parsing XML', asy
   });
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/nested-gzip']);
   assert.equal(found.coverage,'complete');
+});
+
+test('rejects excessive HTTP content-encoding layers', async () => {
+  await assert.rejects(discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response('<urlset/>',200,{'content-encoding':'gzip, br, deflate, gzip'});
+  }),/too many sitemap content-encoding layers/);
+});
+
+test('stops decompression when the discovery deadline expires', async () => {
+  const originalNow=Date.now; let calls=0;
+  Date.now=()=>++calls<=9?1000:2000;
+  try {
+    const compressed=brotliCompressSync(Buffer.from('<urlset><!--bounded decode deadline--></urlset>'));
+    await assert.rejects(discoverSitemap(origin,{...defaults,discoveryTimeout:1000},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+      const url=new URL(input);
+      return url.pathname==='/robots.txt'?response('',404):response(compressed,200,{'content-encoding':'br'});
+    }),/discovery deadline exceeded/);
+    assert.equal(calls,10);
+  } finally { Date.now=originalNow; }
+});
+
+test('checks the discovery deadline between XML parsing chunks', async () => {
+  const originalNow=Date.now; let calls=0;
+  Date.now=()=>++calls<=9?1000:2000;
+  try {
+    const xml='<urlset><!--'+'x'.repeat(200000)+'--><url><loc>https://docs.example/late</loc></url></urlset>';
+    await assert.rejects(discoverSitemap(origin,{...defaults,discoveryTimeout:1000},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+      const url=new URL(input);
+      return url.pathname==='/robots.txt'?response('',404):response(xml);
+    }),/discovery deadline exceeded/);
+    assert.equal(calls,10);
+  } finally { Date.now=originalNow; }
 });
 
 test('rejects decoded XML above 16 MiB after valid compression', async () => {

@@ -16,8 +16,9 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
       });` : '';
   const transport = `import {createServer} from 'node:http';
     let deadlineExpired=false;
+    let deadlineChecksAfterSitemap=0;
     const originalDateNow=Date.now;
-    Date.now=()=>originalDateNow()+(deadlineExpired?2000:0);
+    Date.now=()=>originalDateNow()+(deadlineExpired&&++deadlineChecksAfterSitemap>=8?2000:0);
     const productionServer=createServer((req,res)=>{
       if(req.url==='/robots.txt') return res.writeHead(404).end();
       if(req.url==='/sitemap.xml') { res.writeHead(200,{'content-type':'application/xml'}); if(${deadlineBeforeFirstPage}) deadlineExpired=true; res.end(sitemapBody); return; }
@@ -183,6 +184,7 @@ test('bounds large discovery warnings while preserving confirmed regressions in 
     assert.ok(summary.length<100000,`summary was ${summary.length} characters`);
     assert.match(summary,/Warnings \(35\)/);
     assert.match(summary,/truncated; full diagnostics in workflow log/);
+    assert.match(summary,/<pre><code>[\s\S]*<\/code><\/pre>/);
     assert.match(summary,/<b>regression<\/b>/);
   } finally {
     await rm(outputDir,{recursive:true,force:true});

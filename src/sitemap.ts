@@ -42,11 +42,13 @@ const MAX_PATH_FILTERS = 50;
 const MAX_PATH_FILTER_LENGTH = 256;
 const MAX_WARNINGS = 50;
 const MAX_REDIRECTS = 5;
+const MAX_CONTENT_ENCODINGS = 3;
+const XML_PARSE_CHUNK_CHARS = 64 * 1024;
 
-function parseXml(xml: string): XmlDocument {
+function parseXml(xml: string, deadline: number): XmlDocument {
   let root = '';
   let rootNamespace = '';
-  const stack: { name: string; namespace: string; text: string; entry: boolean; invalidEntry: boolean; unexpectedRootChild: boolean; location: boolean; invalidLocation: boolean; hasLocation: boolean }[] = [];
+  const stack: { name: string; namespace: string; text: string; entry: boolean; invalidEntry: boolean; unexpectedRootChild: boolean; location: boolean; locationCount: number; invalidLocation: boolean; hasLocation: boolean }[] = [];
   const locations: string[] = [];
   let truncated = false;
   let invalidLocations = 0;
@@ -78,7 +80,12 @@ function parseXml(xml: string): XmlDocument {
     const entry = stack.length === 1 && parent?.name === root && name === expectedEntry && namespace === rootNamespace;
     if (entry && root === 'sitemapindex') sitemapIndexEntries++;
     const location = name === 'loc' && parent?.entry === true && namespace === rootNamespace;
-    stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, unexpectedRootChild, location, invalidLocation: false, hasLocation: false });
+    if (name === 'loc' && namespace === rootNamespace && stack.some(node => node.entry) && !location) malformedStructure = true;
+    if (location && parent) {
+      parent.locationCount++;
+      if (parent.locationCount > 1) malformedStructure = true;
+    }
+    stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, unexpectedRootChild, location, locationCount: 0, invalidLocation: false, hasLocation: false });
   });
   parser.on('text', appendText);
   parser.on('cdata', appendText);
@@ -102,7 +109,12 @@ function parseXml(xml: string): XmlDocument {
     if (node?.entry && !node.hasLocation) truncated = true;
     if (node?.invalidEntry || node?.unexpectedRootChild) malformedStructure = true;
   });
-  parser.write(xml).close();
+  for (let offset = 0; offset < xml.length; offset += XML_PARSE_CHUNK_CHARS) {
+    if (Date.now() >= deadline) throw new Error('discovery deadline exceeded');
+    parser.write(xml.slice(offset, offset + XML_PARSE_CHUNK_CHARS));
+  }
+  if (Date.now() >= deadline) throw new Error('discovery deadline exceeded');
+  parser.close();
   if (stack.length || !['urlset', 'sitemapindex'].includes(root)) throw new Error('Unsupported or malformed sitemap XML');
   return { kind: root as XmlDocument['kind'], locations, truncated, invalidLocations, malformedStructure,
     emptyIndex: root === 'sitemapindex' && sitemapIndexEntries === 0 };
@@ -146,14 +158,16 @@ function eligible(url: URL, origin: URL) {
   return url.origin === origin.origin && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
 }
 
-async function bodyBytes(response: Response) {
+async function bodyBytes(response: Response, deadline: number) {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('empty sitemap response');
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     for (;;) {
+      if (Date.now() >= deadline) throw new Error('discovery deadline exceeded');
       const { done, value } = await reader.read();
+      if (Date.now() >= deadline) throw new Error('discovery deadline exceeded');
       if (done) break;
       size += value.byteLength;
       if (size > MAX_RESPONSE_BYTES) throw new Error('sitemap response exceeds 8 MiB');
@@ -172,28 +186,32 @@ async function bodyBytes(response: Response) {
       else if (encoding === 'deflate' || encoding === 'br') normalized.push(encoding);
       else throw new Error('unsupported sitemap content-encoding');
     }
-    for (const encoding of normalized.reverse()) bytes = await decodeCompressed(bytes, encoding);
+    if (normalized.length > MAX_CONTENT_ENCODINGS) throw new Error('too many sitemap content-encoding layers');
+    for (const encoding of normalized.reverse()) bytes = await decodeCompressed(bytes, encoding, deadline);
   }
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    bytes = await decodeCompressed(bytes, 'gzip');
+    bytes = await decodeCompressed(bytes, 'gzip', deadline);
   }
+  if (Date.now() >= deadline) throw new Error('discovery deadline exceeded');
   if (bytes.byteLength > MAX_XML_BYTES) throw new Error('sitemap XML exceeds 16 MiB');
   return bytes;
 }
 
-async function decodeCompressed(bytes: Buffer, encoding: 'gzip' | 'deflate' | 'br') {
+async function decodeCompressed(bytes: Buffer, encoding: 'gzip' | 'deflate' | 'br', deadline: number) {
   const decoder = encoding === 'gzip' ? createGunzip() : encoding === 'deflate' ? createInflate() : createBrotliDecompress();
   const chunks: Buffer[] = [];
   let size = 0;
   try {
+    if (Date.now() >= deadline) throw new Error('discovery deadline exceeded');
     for await (const chunk of Readable.from([bytes]).pipe(decoder)) {
+      if (Date.now() >= deadline) throw new Error('discovery deadline exceeded');
       const decoded = Buffer.from(chunk as Uint8Array);
       size += decoded.byteLength;
       if (size > MAX_XML_BYTES) throw new Error('sitemap XML exceeds 16 MiB');
       chunks.push(decoded);
     }
   } catch (error) {
-    if (error instanceof Error && error.message === 'sitemap XML exceeds 16 MiB') throw error;
+    if (error instanceof Error && ['sitemap XML exceeds 16 MiB', 'discovery deadline exceeded'].includes(error.message)) throw error;
     throw new Error('invalid or oversized compressed sitemap');
   }
   return Buffer.concat(chunks);
@@ -231,6 +249,7 @@ async function getSameOrigin(url: URL, origin: URL, deadline: number, timeout: n
   let current = new URL(url);
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
     if (!eligible(current, origin)) throw new Error('cross-origin sitemap URL or redirect rejected: ' + current.origin);
+    if (current.href.length > MAX_LOCATION_LENGTH) throw new Error(`sitemap URL exceeds ${MAX_LOCATION_LENGTH} characters`);
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('discovery deadline exceeded');
     const response = await get(current, { redirect: 'manual', signal: AbortSignal.timeout(Math.min(timeout, remaining)) });
@@ -286,13 +305,14 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   try {
     const { response: robots, url: finalRobotsUrl } = await getSameOrigin(robotsUrl, origin, deadline, options.requestTimeout, get);
     if (robots.status === 200) {
-      const text = new TextDecoder().decode(await bodyBytes(robots));
+      const text = new TextDecoder().decode(await bodyBytes(robots, deadline));
       const lines = text.split(/\r\n?|\n/, MAX_ROBOTS_LINES + 1);
       if (lines.length > MAX_ROBOTS_LINES) { coverage = 'partial'; warn('robots.txt line limit reached'); }
       for (const line of lines.slice(0, MAX_ROBOTS_LINES)) {
-        const match = /^\s*sitemap\s*:\s*(.*?)\s*$/i.exec(line.split('#', 1)[0]);
-        if (!match) continue;
-        const directive = match[1].trim();
+        const declaration = line.split('#', 1)[0];
+        const colon = declaration.indexOf(':');
+        if (colon < 0 || declaration.slice(0, colon).trim().toLowerCase() !== 'sitemap') continue;
+        const directive = declaration.slice(colon + 1).trim();
         if (!directive) continue;
         try {
           const url = sitemapUrl(directive, finalRobotsUrl, origin);
@@ -305,7 +325,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         }
         catch (error) { coverage = 'partial'; warn(error instanceof Error ? error.message : 'invalid sitemap directive'); }
       }
-    } else if (robots.status !== 204 && robots.status !== 404) {
+    } else if (![204, 404, 410].includes(robots.status)) {
       coverage = 'partial';
       warn('robots.txt returned HTTP ' + robots.status + '; only the fallback sitemap can be checked');
     }
@@ -336,7 +356,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       response = fetched.response;
       finalSitemapUrl = fetched.url;
       if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
-      doc = parseXml(new TextDecoder('utf-8', { fatal: true }).decode(await bodyBytes(response)));
+      doc = parseXml(new TextDecoder('utf-8', { fatal: true }).decode(await bodyBytes(response, deadline)), deadline);
     } catch (error) {
       coverage = 'partial';
       warn(`sitemap ${item.url.pathname} could not be read: ${error instanceof Error ? error.message : 'request failed'}`);

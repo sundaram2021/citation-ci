@@ -155,7 +155,7 @@ async function main() {
     const warningText = autoDiscovery?.warnings.join('; ') ?? '';
     const warningSummary = warningText.length > 500 ? warningText.slice(0, 500) + '… [truncated; full diagnostics in workflow log]' : warningText;
     const summaryDiscoveryLines = autoDiscovery ? `\nDiscovery: sitemap, ${autoDiscovery.sitemapDocuments} sitemap documents, ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors, ${autoDiscovery.coverage} coverage` +
-      (warningText ? `\nWarnings (${autoDiscovery.warnings.length}): ${escape(warningSummary)}` : '') : '';
+      (warningText ? `\nWarnings (${autoDiscovery.warnings.length}):\n<pre><code>${escape(warningSummary)}</code></pre>` : '') : '';
     let report = '## Citation CI\n\n' + summary + summaryDiscoveryLines.replaceAll('\n', '\n\n') + '\n\n';
     if (report.length > summaryLimit - (findings.length ? 16384 : notice.length))
       report = '## Citation CI\n\n' + short(summary, 512) + '\n\n';
