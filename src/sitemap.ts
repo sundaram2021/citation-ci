@@ -361,9 +361,10 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       const item = sitemapQueue.shift()!;
       queuedSitemaps.delete(item.url.href);
       if (seenSitemaps.has(item.url.href) || parsedSitemaps.has(item.url.href)) continue;
-      if (seenSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break; }
-      seenSitemaps.add(item.url.href);
       if (item.depth > options.maxDepth) { coverage = 'partial'; warn('sitemap nesting depth limit reached'); continue; }
+      if (parsedSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break sitemapTraversal; }
+      if (seenSitemaps.size >= options.maxDocuments * 2) { coverage = 'partial'; warn('sitemap request limit reached'); break sitemapTraversal; }
+      seenSitemaps.add(item.url.href);
       let response: Response | undefined;
       let finalSitemapUrl: URL;
       let doc: XmlDocument;
