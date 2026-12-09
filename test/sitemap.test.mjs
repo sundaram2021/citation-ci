@@ -763,3 +763,28 @@ test('redirect aliases do not exhaust the document cap', async () => {
   assert.equal(found.sitemapDocuments,2);
   assert.equal(found.coverage,'complete');
 });
+
+test('charges redirect hops and sitemap requests to one shared budget', async () => {
+  const calls=[];
+  await assert.rejects(discoverSitemap(origin,{...defaults,maxDocuments:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /first.xml');
+    if(url.pathname==='/first.xml') return response('',301,{location:'/second.xml'});
+    return response('<urlset><url><loc>https://docs.example/page</loc></url></urlset>');
+  }),/sitemap request limit reached/);
+  assert.deepEqual(calls,['/robots.txt','/first.xml']);
+});
+
+test('clears fragments on sitemap redirect destinations', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname+url.hash);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /alias.xml');
+    if(url.pathname==='/alias.xml') return response('',301,{location:'/target.xml#section'});
+    if(url.pathname==='/target.xml') return response('<urlset><url><loc>https://docs.example/page</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/page']);
+  assert.equal(found.coverage,'complete');
+  assert.deepEqual(calls,['/robots.txt','/alias.xml','/target.xml']);
+});

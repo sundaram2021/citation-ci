@@ -77,17 +77,22 @@ async function main() {
     await discover(production, values['source-repo'], values['source-path']) : [];
   let autoDiscovery: Awaited<ReturnType<typeof discoverSitemap>> | undefined;
   if (values['auto-discover']) {
-    autoDiscovery = await discoverSitemap(production, {
-      maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
-      includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? []
-    }, async (url, anchorSink, signal, onAnchorLimit, anchorFindings, onAnchorFailure, onInvalidAnchor) => {
-      const [finding] = await inspectDocument([url], production, {
-        ...policy, anchorSink: anchors === 'none' ? undefined : anchorSink,
-        anchorFindingSink: anchors === 'none' ? undefined : anchorFindings,
-        onAnchorLimit, onAnchorFailure, onInvalidAnchor, anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal
+    try {
+      autoDiscovery = await discoverSitemap(production, {
+        maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
+        includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? []
+      }, async (url, anchorSink, signal, onAnchorLimit, anchorFindings, onAnchorFailure, onInvalidAnchor) => {
+        const [finding] = await inspectDocument([url], production, {
+          ...policy, anchorSink: anchors === 'none' ? undefined : anchorSink,
+          anchorFindingSink: anchors === 'none' ? undefined : anchorFindings,
+          onAnchorLimit, onAnchorFailure, onInvalidAnchor, anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal
+        });
+        return finding;
       });
-      return finding;
-    });
+    } catch (error) {
+      if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'discovery-complete=false\n');
+      throw error;
+    }
     citations = autoDiscovery.citations;
   }
   const rows: { path: string; count: number; engines: string[]; sources?: Source[]; verdict: ReturnType<typeof verdict>;

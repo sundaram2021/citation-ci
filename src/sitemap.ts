@@ -247,13 +247,16 @@ function rawGet(input: RequestInfo | URL, init?: RequestInit): Promise<Response>
 
 const ALREADY_PARSED = Symbol('already-parsed-sitemap');
 
+type RequestBudget = { remaining: number };
+
 async function getSameOrigin(url: URL, origin: URL, deadline: number, timeout: number, get: typeof fetch,
-  isParsed?: (url: URL) => boolean) {
+  isParsed?: (url: URL) => boolean, budget?: RequestBudget) {
   let current = new URL(url);
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
     if (isParsed?.(current)) throw ALREADY_PARSED;
     if (!eligible(current, origin)) throw new Error('cross-origin sitemap URL or redirect rejected: ' + current.origin);
     if (current.href.length > MAX_LOCATION_LENGTH) throw new Error(`sitemap URL exceeds ${MAX_LOCATION_LENGTH} characters`);
+    if (budget && budget.remaining-- <= 0) throw new Error('sitemap request limit reached');
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('discovery deadline exceeded');
     const response = await get(current, { redirect: 'manual', signal: AbortSignal.timeout(Math.min(timeout, remaining)) });
@@ -262,6 +265,7 @@ async function getSameOrigin(url: URL, origin: URL, deadline: number, timeout: n
       await response.body?.cancel();
       if (!location) throw new Error('redirect without a destination');
       current = new URL(location, current);
+      current.hash = '';
       continue;
     }
     return { response, url: current };
@@ -307,9 +311,10 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   let sitemapDocuments = 0;
   let totalPageUrlLength = 0;
 
+  const budget: RequestBudget = { remaining: options.maxDocuments * 2 };
   const robotsUrl = new URL('/robots.txt', origin);
   try {
-    const { response: robots, url: finalRobotsUrl } = await getSameOrigin(robotsUrl, origin, deadline, options.requestTimeout, get);
+    const { response: robots, url: finalRobotsUrl } = await getSameOrigin(robotsUrl, origin, deadline, options.requestTimeout, get, undefined, budget);
     if (robots.status === 200) {
       const text = new TextDecoder().decode(await bodyBytes(robots, deadline));
       const lines = text.split(/\r\n?|\n/, MAX_ROBOTS_LINES + 1);
@@ -363,14 +368,13 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       if (seenSitemaps.has(item.url.href) || parsedSitemaps.has(item.url.href)) continue;
       if (item.depth > options.maxDepth) { coverage = 'partial'; warn('sitemap nesting depth limit reached'); continue; }
       if (parsedSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break sitemapTraversal; }
-      if (seenSitemaps.size >= options.maxDocuments * 2) { coverage = 'partial'; warn('sitemap request limit reached'); break sitemapTraversal; }
       seenSitemaps.add(item.url.href);
       let response: Response | undefined;
       let finalSitemapUrl: URL;
       let doc: XmlDocument;
       try {
         const fetched = await getSameOrigin(item.url, origin, deadline, options.requestTimeout, get,
-          url => url.href !== item.url.href && parsedSitemaps.has(url.href));
+          url => url.href !== item.url.href && parsedSitemaps.has(url.href), budget);
         response = fetched.response;
         finalSitemapUrl = fetched.url;
         if (response.status !== 200) throw new Error(`HTTP ${response.status}`);

@@ -5,7 +5,7 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
-const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false, discoveryFails = false) => {
   const productionBody = topAnchor ? "'<h1 id=\"top\">Top</h1>'" : oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const sitemapPaths = summaryStorm ? "Array.from({length:35},(_,i)=>'/missing-'+i+'.xml?noise='+'w'.repeat(7000))" : JSON.stringify(deadlineScenario ? ['/slow','/docs/guide'] : ['/docs/guide']);
   const slowRoute = deadlineScenario ? `
@@ -21,7 +21,7 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
     Date.now=()=>originalDateNow()+(deadlineExpired&&++deadlineChecksAfterSitemap>=8?2000:0);
     const productionServer=createServer((req,res)=>{
       if(req.url==='/robots.txt') return res.writeHead(404).end();
-      if(req.url==='/sitemap.xml') { res.writeHead(200,{'content-type':'application/xml'}); if(${deadlineBeforeFirstPage}) deadlineExpired=true; res.end(sitemapBody); return; }
+      if(req.url==='/sitemap.xml') { if(${discoveryFails}) return res.writeHead(404).end(); res.writeHead(200,{'content-type':'application/xml'}); if(${deadlineBeforeFirstPage}) deadlineExpired=true; res.end(sitemapBody); return; }
       if(${summaryStorm}&&req.url==='/real-sitemap.xml') { res.writeHead(200,{'content-type':'application/xml'}); res.end(realSitemapBody); return; }
       res.writeHead(404).end();
     });
@@ -242,4 +242,18 @@ test('per-page anchor truncation is surfaced as incomplete automatic discovery',
   assert.equal(data.discovery.coverage,'partial');
   assert.match(data.discovery.warnings.join(' '),/per-page automatic anchor limit reached/);
   assert.equal(data.discovery.anchors,1);
+});
+
+test('writes discovery-complete=false when automatic discovery fails',async()=>{
+  const outputDir=await mkdtemp(join(tmpdir(),'citation-ci-failure-'));
+  try {
+    const outputFile=join(outputDir,'github-output');
+    const result=run(['--auto-discover','--json'],false,false,false,false,false,false,false,outputFile,false,undefined,false,true);
+    assert.equal(result.status,2,result.stderr);
+    assert.match(result.stderr,/No usable same-origin sitemap/);
+    const output=await readFile(outputFile,'utf8');
+    assert.match(output,/^discovery-complete=false$/m);
+  } finally {
+    await rm(outputDir,{recursive:true,force:true});
+  }
 });
