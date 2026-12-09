@@ -238,7 +238,7 @@ function rawGet(input: RequestInfo | URL, init?: RequestInit): Promise<Response>
         reject(error);
       }
     };
-    const options = {method: 'GET', agent: false, headers: {'accept': '*/*', 'accept-encoding': 'gzip, deflate, br'}, signal: init?.signal ?? undefined};
+    const options = {method: 'GET', headers: {'accept': '*/*', 'accept-encoding': 'gzip, deflate, br'}, signal: init?.signal ?? undefined};
     const request = url.protocol === 'https:' ? https.request(url, options, onResponse) : http.request(url, options, onResponse);
     request.once('error', reject);
     request.end();
