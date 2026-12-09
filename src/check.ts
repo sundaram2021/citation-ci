@@ -15,17 +15,20 @@ export function site(value: string): URL {
   return url;
 }
 
-function anchorIds(html: string) {
+function anchorIds(html: string, mode: 'headings' | 'all' = 'all') {
   const ids = new Set<string>();
-  const stack: DefaultTreeAdapterTypes.Node[] = [parse(html)];
+  const stack: { node: DefaultTreeAdapterTypes.Node; inHeading: boolean }[] = [{ node: parse(html), inHeading: false }];
   while (stack.length) {
-    const node = stack.pop()!;
+    const { node, inHeading } = stack.pop()!;
+    const heading = inHeading || ('tagName' in node && /^h[1-6]$/.test(node.tagName));
     if ('attrs' in node) {
       for (const attr of node.attrs) {
-        if (attr.name === 'id' || (node.tagName === 'a' && attr.name === 'name')) ids.add(attr.value);
+        if (attr.value && (mode === 'all' || heading) &&
+            (attr.name === 'id' || (node.tagName === 'a' && attr.name === 'name'))) ids.add(attr.value);
       }
     }
-    if ('childNodes' in node) for (const child of node.childNodes) stack.push(child);
+    if ('childNodes' in node) for (let i = node.childNodes.length - 1; i >= 0; i--)
+      stack.push({ node: node.childNodes[i], inHeading: heading });
   }
   return ids;
 }
@@ -58,6 +61,11 @@ export type CheckPolicy = {
   parentMoves?: ReadonlyMap<string, string>;
   errorPageMarker?: string;
   headers?: Record<string, string>;
+  anchorMode?: 'headings' | 'all';
+  anchorSink?: Set<string>;
+  onAnchorLimit?: () => void;
+  maxAnchors?: number;
+  signal?: AbortSignal;
 };
 
 // All citations in a group share the exact document URL, including its query.
@@ -69,7 +77,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
   let overrideHash: string | undefined;
   let explicitFragmentDocument: string | undefined;
   let homepageSectionTargeted = false;
-  const signal = AbortSignal.timeout(10000);
+  const signal = policy.signal ?? AbortSignal.timeout(10000);
   const visited = new Set<string>();
   const all = (state: Finding['state'], detail: string) => citations.map(() => ({ state, detail }));
   try {
@@ -107,15 +115,27 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
         let htmlError: Finding | undefined;
         const hashes = citations.map(url => overrideHash ?? url.hash);
         const needsIds = hashes.some(hash => hash && hash.toLowerCase() !== '#top' && !hash.includes(':~:'));
-        if (html && (needsIds || policy.errorPageMarker)) {
+        if (html && (needsIds || policy.errorPageMarker || policy.anchorSink)) {
           try {
             const body = await readHtml(res);
             if (policy.errorPageMarker && body.includes(policy.errorPageMarker))
               return all('broken', 'matched configured error page marker');
-            if (needsIds) ids = anchorIds(body);
+            if (needsIds) ids = anchorIds(body, 'all');
+            if (policy.anchorSink) {
+              const discovered = anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings');
+              for (const id of discovered) {
+                if (policy.anchorSink.has(id)) continue;
+                if (policy.anchorSink.size >= (policy.maxAnchors ?? 200)) {
+                  policy.onAnchorLimit?.();
+                  break;
+                }
+                policy.anchorSink.add(id);
+              }
+            }
           } catch (error) {
             if (policy.errorPageMarker) throw error;
             htmlError = unknown(error);
+            if (policy.anchorSink) return all('unknown', 'cannot discover HTML anchors: ' + htmlError.detail);
           }
         }
         return citations.map((citation, i): Finding => {

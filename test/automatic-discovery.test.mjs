@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {readFile} from 'node:fs/promises';
+
+const run = (args, oversizedHtml = false) => {
+  const productionBody = oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
+  const transport = `const hits=[];
+    globalThis.fetch=async (input,options={})=>{
+      const url=new URL(input); hits.push(url.origin+url.pathname);
+      if(url.origin==='https://docs.test'&&url.pathname==='/robots.txt') return new Response('Sitemap: /sitemap.xml');
+      if(url.origin==='https://docs.test'&&url.pathname==='/sitemap.xml') return new Response('<urlset><url><loc>https://docs.test/docs/guide</loc></url></urlset>');
+      if(url.origin==='https://docs.test'&&url.pathname==='/docs/guide') return new Response(${productionBody},{headers:{'content-type':'text/html'}});
+      if(url.origin==='https://preview.test'&&url.pathname==='/docs/guide') return new Response('<h2 id="missing">API</h2><div id="generated-widget"></div>',{headers:{'content-type':'text/html'}});
+      throw new Error('unexpected request '+url.href);
+    };
+    process.on('exit',()=>process.stdout.write('\\nHITS:'+JSON.stringify(hits)+'\\n'));`;
+  const init='data:text/javascript;base64,'+Buffer.from(transport).toString('base64');
+  return spawnSync(process.execPath,['--import',init,'src/cli.ts','--production','https://docs.test','--preview','https://preview.test',...args],{encoding:'utf8'});
+};
+
+test('auto discovery catches a removed heading and reuses the production page response',()=>{
+  const result=run(['--auto-discover','--json']);
+  assert.equal(result.status,1,result.stderr);
+  const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+  const data=JSON.parse(jsonText);
+  const hits=JSON.parse(hitsLine.trim());
+  assert.equal(data.discovery.method,'sitemap');
+  assert.equal(data.discovery.pages,1);
+  assert.equal(data.discovery.anchors,1);
+  assert.equal(data.rows.length,2);
+  assert.equal(data.rows.find(row=>row.path==='/docs/guide#api-keys').verdict,'regression');
+  assert.equal(data.rows.find(row=>row.path==='/docs/guide').verdict,'pass');
+  assert.equal(hits.filter(path=>path==='https://docs.test/docs/guide').length,1);
+  assert.equal(hits.filter(path=>path==='https://preview.test/docs/guide').length,1);
+});
+
+test('automatic discovery validates limits and rejects combining inventory providers',()=>{
+  const invalidLimit=run(['--auto-discover','--max-pages','0','--json']);
+  assert.equal(invalidLimit.status,2);
+  assert.match(invalidLimit.stderr,/max-pages must be an integer/);
+  const mixed=run(['--auto-discover','--file','citations.txt']);
+  assert.equal(mixed.status,2);
+  assert.match(mixed.stderr,/^Citation CI: node src\/cli/);
+});
+
+test('none and all anchor policies change targets predictably',()=>{
+  const all=run(['--auto-discover','--anchors','all','--json']);
+  assert.equal(all.status,1,all.stderr);
+  const allData=JSON.parse(all.stdout.split('\nHITS:')[0]);
+  assert.equal(allData.discovery.anchors,2);
+  assert.ok(allData.rows.some(row=>row.path==='/docs/guide#generated-widget'));
+
+  const none=run(['--auto-discover','--anchors','none','--json']);
+  assert.equal(none.status,0,none.stderr);
+  const noneData=JSON.parse(none.stdout.split('\nHITS:')[0]);
+  assert.equal(noneData.discovery.anchors,0);
+  assert.deepEqual(noneData.rows.map(row=>row.path),['/docs/guide']);
+});
+
+test('Action exposes auto discovery and only forwards discovery defaults when enabled',async()=>{
+  const action=await readFile('action.yml','utf8');
+  const cli=await readFile('src/cli.ts','utf8');
+  assert.match(action,/^  auto-discover:/m);
+  assert.match(action,/^  anchors:/m);
+  assert.match(action,/^  discovery-timeout:/m);
+  assert.match(action,/^  discovery-complete:/m);
+  assert.match(cli,/discovery-complete=\$\{discoveryComplete\}/);
+  assert.match(action,/if \[\[ "\$AUTO_DISCOVER" == true \]\]; then/m);
+  assert.match(action,/args\+\=\(--auto-discover --anchors/);
+});
+
+test('oversized production HTML makes automatic anchor comparison inconclusive',()=>{
+  const result=run(['--auto-discover','--json'],true);
+  assert.equal(result.status,2,result.stderr);
+  const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
+  assert.equal(data.discovery.coverage,'partial');
+  assert.match(data.discovery.warnings.join(' '),/could not be inspected for automatic anchor discovery/);
+  assert.ok(data.rows.some(row=>row.verdict==='inconclusive'));
+});
+
+test('per-page anchor truncation is surfaced as incomplete automatic discovery',()=>{
+  const result=run(['--auto-discover','--anchors','all','--max-anchors-per-page','1','--json']);
+  assert.equal(result.status,1,result.stderr);
+  const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
+  assert.equal(data.discovery.coverage,'partial');
+  assert.match(data.discovery.warnings.join(' '),/per-page automatic anchor limit reached/);
+  assert.equal(data.discovery.anchors,1);
+});

@@ -1,0 +1,319 @@
+import { gunzipSync } from 'node:zlib';
+import { SaxesParser } from 'saxes';
+import type { Citation, Finding } from './check.ts';
+
+export type SitemapOptions = {
+  maxPages: number;
+  maxTotalAnchors: number;
+  maxDocuments: number;
+  maxDepth: number;
+  concurrency: number;
+  requestTimeout: number;
+  discoveryTimeout: number;
+  includePaths: string[];
+  excludePaths: string[];
+};
+
+export type SitemapResult = {
+  citations: Citation[];
+  baseline: Map<string, Finding>;
+  sitemapDocuments: number;
+  pages: number;
+  anchors: number;
+  coverage: 'complete' | 'partial';
+  warnings: string[];
+};
+
+type XmlDocument = { kind: 'urlset' | 'sitemapindex'; locations: string[]; truncated: boolean };
+
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_XML_BYTES = 16 * 1024 * 1024;
+const MAX_XML_DEPTH = 256;
+const MAX_LOCATIONS_PER_SITEMAP = 10000;
+const MAX_ROBOTS_LINES = 10000;
+const MAX_LOCATION_LENGTH = 8192;
+const MAX_TOTAL_PAGE_URL_LENGTH = 8 * 1024 * 1024;
+const MAX_ANCHOR_LENGTH = 2048;
+const MAX_TOTAL_ANCHOR_URL_LENGTH = 8 * 1024 * 1024;
+const MAX_WARNINGS = 50;
+const MAX_REDIRECTS = 5;
+
+function parseXml(xml: string): XmlDocument {
+  let root = '';
+  const stack: { name: string; text: string }[] = [];
+  const locations: string[] = [];
+  let truncated = false;
+  const parser = new SaxesParser({ xmlns: true });
+  parser.on('doctype', () => { throw new Error('Sitemaps containing a DOCTYPE are not accepted'); });
+  parser.on('opentag', tag => {
+    if (stack.length >= MAX_XML_DEPTH) throw new Error('sitemap XML nesting depth limit reached');
+    const name = tag.local.toLowerCase();
+    if (!stack.length) root = name;
+    stack.push({ name, text: '' });
+  });
+  parser.on('text', text => {
+    const loc = stack.at(-1);
+    if (loc?.name === 'loc') loc.text += text;
+  });
+  parser.on('closetag', () => {
+    const node = stack.pop();
+    if (node?.name === 'loc' && ['url', 'sitemap'].includes(stack.at(-1)?.name ?? '')) {
+      const value = node.text.trim();
+      if (value) {
+        if (value.length > MAX_LOCATION_LENGTH || locations.length >= MAX_LOCATIONS_PER_SITEMAP) truncated = true;
+        else locations.push(value);
+      }
+    }
+  });
+  parser.write(xml).close();
+  if (stack.length || !['urlset', 'sitemapindex'].includes(root)) throw new Error('Unsupported or malformed sitemap XML');
+  return { kind: root as XmlDocument['kind'], locations, truncated };
+}
+
+function matches(path: string, patterns: string[]) {
+  return patterns.some(pattern => {
+    const expression = '^' + pattern.split('*').map(part => part.replace(/[|\\{}()[\]^$+?.]/g, '\\$&')).join('.*') + '$';
+    return new RegExp(expression).test(path);
+  });
+}
+
+function eligible(url: URL, origin: URL) {
+  return url.origin === origin.origin && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
+}
+
+async function bodyBytes(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('empty sitemap response');
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_RESPONSE_BYTES) throw new Error('sitemap response exceeds 8 MiB');
+      chunks.push(value);
+    }
+  } finally {
+    try { await reader.cancel(); } finally { reader.releaseLock(); }
+  }
+  let bytes = Buffer.concat(chunks);
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    try { bytes = gunzipSync(bytes, { maxOutputLength: MAX_XML_BYTES }); }
+    catch { throw new Error('invalid or oversized gzip sitemap'); }
+  }
+  if (bytes.byteLength > MAX_XML_BYTES) throw new Error('sitemap XML exceeds 16 MiB');
+  return bytes;
+}
+
+async function getSameOrigin(url: URL, origin: URL, deadline: number, timeout: number, get: typeof fetch) {
+  let current = new URL(url);
+  for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+    if (!eligible(current, origin)) throw new Error('cross-origin sitemap URL or redirect rejected: ' + current.origin);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('discovery deadline exceeded');
+    const response = await get(current, { redirect: 'manual', signal: AbortSignal.timeout(Math.min(timeout, remaining)) });
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get('location');
+      await response.body?.cancel();
+      if (!location) throw new Error('redirect without a destination');
+      current = new URL(location, current);
+      continue;
+    }
+    return response;
+  }
+  throw new Error('sitemap redirect limit exceeded');
+}
+
+function sitemapUrl(raw: string, base: URL, origin: URL) {
+  let url: URL;
+  try { url = new URL(raw, base); }
+  catch { throw new Error('invalid sitemap URL'); }
+  if (!eligible(url, origin) || url.hash) throw new Error('cross-origin or invalid sitemap URL rejected: ' + url.origin);
+  return url;
+}
+
+export async function discoverSitemap(origin: URL, options: SitemapOptions,
+  inspect: (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void) => Promise<Finding>, get: typeof fetch = fetch): Promise<SitemapResult> {
+  const started = Date.now();
+  const deadline = started + options.discoveryTimeout;
+  const warnings: string[] = [];
+  let omittedWarnings = 0;
+  const warn = (message: string) => {
+    if (warnings.length < MAX_WARNINGS) warnings.push(message);
+    else omittedWarnings++;
+  };
+  const reportedWarnings = () => omittedWarnings ? [...warnings, `${omittedWarnings} additional warning(s) omitted`] : warnings;
+  let coverage: SitemapResult['coverage'] = 'complete';
+  const sitemapQueue: { url: URL; depth: number }[] = [];
+  const seenSitemaps = new Set<string>();
+  const pages = new Map<string, URL>();
+  let sitemapDocuments = 0;
+  let totalPageUrlLength = 0;
+
+  const robotsUrl = new URL('/robots.txt', origin);
+  try {
+    const robots = await getSameOrigin(robotsUrl, origin, deadline, options.requestTimeout, get);
+    if (robots.status === 200) {
+      const text = new TextDecoder().decode(await bodyBytes(robots));
+      const lines = text.split(/\r?\n/, MAX_ROBOTS_LINES + 1);
+      if (lines.length > MAX_ROBOTS_LINES) { coverage = 'partial'; warn('robots.txt line limit reached'); }
+      for (const line of lines.slice(0, MAX_ROBOTS_LINES)) {
+        const match = /^\s*sitemap\s*:\s*(.*?)\s*$/i.exec(line);
+        if (!match) continue;
+        if (sitemapQueue.length >= options.maxDocuments) {
+          coverage = 'partial'; warn('sitemap document limit reached'); break;
+        }
+        try { sitemapQueue.push({ url: sitemapUrl(match[1], robotsUrl, origin), depth: 0 }); }
+        catch (error) { coverage = 'partial'; warn(error instanceof Error ? error.message : 'invalid sitemap directive'); }
+      }
+    } else if (robots.status !== 404) {
+      coverage = 'partial';
+      warn('robots.txt returned HTTP ' + robots.status + '; only the fallback sitemap can be checked');
+    }
+    await robots.body?.cancel();
+  } catch (error) {
+    coverage = 'partial';
+    warn('robots.txt could not be read: ' + (error instanceof Error ? error.message : 'request failed'));
+  }
+  if (!sitemapQueue.length) sitemapQueue.push({ url: new URL('/sitemap.xml', origin), depth: 0 });
+
+  while (sitemapQueue.length) {
+    if (Date.now() >= deadline) { coverage = 'partial'; warn('discovery deadline reached'); break; }
+    const item = sitemapQueue.shift()!;
+    if (seenSitemaps.has(item.url.href)) continue;
+    seenSitemaps.add(item.url.href);
+    if (seenSitemaps.size > options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break; }
+    if (item.depth > options.maxDepth) { coverage = 'partial'; warn('sitemap nesting depth limit reached'); continue; }
+    let response: Response | undefined;
+    let doc: XmlDocument;
+    try {
+      response = await getSameOrigin(item.url, origin, deadline, options.requestTimeout, get);
+      if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+      doc = parseXml(new TextDecoder('utf-8', { fatal: true }).decode(await bodyBytes(response)));
+    } catch (error) {
+      coverage = 'partial';
+      warn(`sitemap ${item.url.pathname} could not be read: ${error instanceof Error ? error.message : 'request failed'}`);
+      await response?.body?.cancel().catch(() => {});
+      continue;
+    }
+    sitemapDocuments++;
+    await response?.body?.cancel();
+    if (doc.truncated) { coverage = 'partial'; warn(`sitemap ${item.url.pathname} entry or URL length limit reached`); }
+    for (const raw of doc.locations) {
+      let url: URL;
+      try { url = sitemapUrl(raw, item.url, origin); }
+      catch (error) { coverage = 'partial'; warn(error instanceof Error ? error.message : 'invalid sitemap entry'); continue; }
+      if (doc.kind === 'sitemapindex') {
+        if (seenSitemaps.has(url.href)) continue;
+        if (sitemapQueue.length + seenSitemaps.size >= options.maxDocuments) {
+          coverage = 'partial'; warn('sitemap document limit reached'); break;
+        }
+        sitemapQueue.push({ url, depth: item.depth + 1 });
+      } else {
+        url.hash = '';
+        if (options.includePaths.length && !matches(url.pathname, options.includePaths)) continue;
+        if (matches(url.pathname, options.excludePaths)) continue;
+        if (!pages.has(url.href) && totalPageUrlLength + url.href.length > MAX_TOTAL_PAGE_URL_LENGTH) {
+          coverage = 'partial'; warn('discovered page URL inventory limit reached'); break;
+        }
+        if (!pages.has(url.href)) totalPageUrlLength += url.href.length;
+        pages.set(url.href, url);
+        if (pages.size > options.maxPages) { coverage = 'partial'; warn('page limit reached'); pages.delete(url.href); totalPageUrlLength -= url.href.length; break; }
+      }
+    }
+  }
+  if (!sitemapDocuments) throw new Error('No usable same-origin sitemap was found' + (reportedWarnings().length ? ': ' + reportedWarnings().join('; ') : ''));
+  if (!pages.size) throw new Error('Sitemap discovery found no eligible pages' + (reportedWarnings().length ? ': ' + reportedWarnings().join('; ') : ''));
+
+  const baseline = new Map<string, Finding>();
+  const pageAnchors = new Map<string, Set<string>>();
+  const pageList = [...pages.values()];
+  let remainingAnchors = options.maxTotalAnchors;
+  let anchorLimitReported = false;
+  let totalAnchorUrlLength = 0;
+  let anchorLengthWarningReported = false;
+  let totalAnchorLengthWarningReported = false;
+  let deadlineWarningReported = false;
+  let inspectionWarningReported = false;
+  for (let start = 0; start < pageList.length; start += options.concurrency) {
+    const batch = pageList.slice(start, start + options.concurrency);
+    const inspected = await Promise.all(batch.map(async url => {
+      const found = new Set<string>();
+      let anchorLimitReached = false;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { url, found, result: undefined, anchorLimitReached };
+      const result = await inspect(url, found, AbortSignal.timeout(Math.min(options.requestTimeout, remaining)), () => { anchorLimitReached = true; });
+      return { url, found, result, anchorLimitReached };
+    }));
+    if (Date.now() >= deadline) {
+      coverage = 'partial';
+      if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');
+      deadlineWarningReported = true;
+    }
+    for (const { url, found, result, anchorLimitReached } of inspected) {
+      if (!result) {
+        coverage = 'partial';
+        if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');
+        deadlineWarningReported = true;
+        continue;
+      }
+      baseline.set(url.href, result);
+      if (result.state === 'unknown') {
+        coverage = 'partial';
+        if (!inspectionWarningReported) warn('one or more production pages could not be inspected for automatic anchor discovery');
+        inspectionWarningReported = true;
+      }
+      if (anchorLimitReached) {
+        coverage = 'partial';
+        warn('per-page automatic anchor limit reached');
+      }
+      const selected = new Set<string>();
+      for (const id of found) {
+        if (id.length > MAX_ANCHOR_LENGTH) {
+          coverage = 'partial';
+          if (!anchorLengthWarningReported) warn('automatic anchor length limit reached');
+          anchorLengthWarningReported = true;
+          continue;
+        }
+        let encodedLength: number;
+        try { encodedLength = encodeURIComponent(id).length; }
+        catch {
+          coverage = 'partial';
+          if (!anchorLengthWarningReported) warn('unsupported automatic anchor ID omitted');
+          anchorLengthWarningReported = true;
+          continue;
+        }
+        if (!remainingAnchors) {
+          coverage = 'partial';
+          if (!anchorLimitReported) warn('total automatic anchor limit reached');
+          anchorLimitReported = true;
+          continue;
+        }
+        if (totalAnchorUrlLength + encodedLength > MAX_TOTAL_ANCHOR_URL_LENGTH) {
+          coverage = 'partial';
+          if (!totalAnchorLengthWarningReported) warn('total automatic anchor URL size limit reached');
+          totalAnchorLengthWarningReported = true;
+          continue;
+        }
+        selected.add(id);
+        remainingAnchors--;
+        totalAnchorUrlLength += encodedLength;
+      }
+      pageAnchors.set(url.href, selected);
+    }
+  }
+
+  const citations: Citation[] = [];
+  let anchors = 0;
+  for (const [key, url] of pages) {
+    citations.push({ url, count: 1, engines: new Set() });
+    for (const id of pageAnchors.get(key) ?? []) {
+      const target = new URL(url);
+      target.hash = encodeURIComponent(id);
+      citations.push({ url: target, count: 1, engines: new Set() });
+      anchors++;
+    }
+  }
+  return { citations, baseline, sitemapDocuments, pages: pages.size, anchors, coverage, warnings: reportedWarnings() };
+}

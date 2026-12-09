@@ -23,6 +23,36 @@ inputs:
   source-token:
     description: GitHub contents-read token for the source API
     required: false
+  auto-discover:
+    description: Discover same-origin documentation pages from robots.txt and sitemap.xml
+    default: 'false'
+  anchors:
+    description: 'Automatic anchor policy: none, headings, or all'
+    default: headings
+  include-path:
+    description: Newline-separated pathname globs to include; * matches any characters
+    required: false
+  exclude-path:
+    description: Newline-separated pathname globs to exclude; exclusions take precedence
+    required: false
+  max-pages:
+    description: Maximum sitemap URLs to inspect
+    default: '1000'
+  max-anchors-per-page:
+    description: Maximum automatic anchors per HTML page
+    default: '200'
+  max-depth:
+    description: Maximum nested sitemap index depth
+    default: '10'
+  concurrency:
+    description: Maximum concurrent document requests, from 1 to 16
+    default: '4'
+  request-timeout:
+    description: Discovery request timeout in milliseconds
+    default: '10000'
+  discovery-timeout:
+    description: Overall sitemap discovery deadline in milliseconds
+    default: '300000'
   vercel-project:
     description: Vercel project ID for preview discovery
     required: false
@@ -54,6 +84,9 @@ outputs:
   exit-code:
     description: 'Checker exit code: 0 clean, 1 regression, 2 inconclusive or error'
     value: ${{ steps.compare.outputs.exit-code }}
+  discovery-complete:
+    description: Whether automatic discovery completed within its configured scope
+    value: ${{ steps.compare.outputs.discovery-complete }}
 runs:
   using: composite
   steps:
@@ -73,6 +106,16 @@ runs:
         SOURCE_REPO: ${{ inputs.source-repo }}
         SOURCE_PATH: ${{ inputs.source-path }}
         GH_SOURCE_TOKEN: ${{ inputs.source-token }}
+        AUTO_DISCOVER: ${{ inputs.auto-discover }}
+        ANCHOR_MODE: ${{ inputs.anchors }}
+        INCLUDE_PATHS: ${{ inputs.include-path }}
+        EXCLUDE_PATHS: ${{ inputs.exclude-path }}
+        MAX_PAGES: ${{ inputs.max-pages }}
+        MAX_ANCHORS: ${{ inputs.max-anchors-per-page }}
+        MAX_DEPTH: ${{ inputs.max-depth }}
+        DISCOVERY_CONCURRENCY: ${{ inputs.concurrency }}
+        REQUEST_TIMEOUT: ${{ inputs.request-timeout }}
+        DISCOVERY_TIMEOUT: ${{ inputs.discovery-timeout }}
         VERCEL_AUTOMATION_BYPASS_SECRET: ${{ inputs.vercel-protection-bypass }}
         VERCEL_PROJECT: ${{ inputs.vercel-project }}
         VERCEL_TEAM_ID: ${{ inputs.vercel-team }}
@@ -84,6 +127,11 @@ runs:
         if [[ -n "$CITATION_FILE" ]]; then args+=(--file "$CITATION_FILE"); fi
         if [[ -n "$SOURCE_REPO" ]]; then args+=(--source-repo "$SOURCE_REPO"); fi
         if [[ -n "$SOURCE_PATH" ]]; then args+=(--source-path "$SOURCE_PATH"); fi
+        if [[ "$AUTO_DISCOVER" == true ]]; then
+          args+=(--auto-discover --anchors "$ANCHOR_MODE" --max-pages "$MAX_PAGES" --max-anchors-per-page "$MAX_ANCHORS" --max-depth "$MAX_DEPTH" --concurrency "$DISCOVERY_CONCURRENCY" --request-timeout "$REQUEST_TIMEOUT" --discovery-timeout "$DISCOVERY_TIMEOUT")
+          while IFS= read -r pattern; do [[ -n "$pattern" ]] && args+=(--include-path "$pattern"); done <<< "$INCLUDE_PATHS"
+          while IFS= read -r pattern; do [[ -n "$pattern" ]] && args+=(--exclude-path "$pattern"); done <<< "$EXCLUDE_PATHS"
+        fi
         if [[ -n "$VERCEL_PROJECT" ]]; then args+=(--vercel-project "$VERCEL_PROJECT"); fi
         if [[ -n "$COMMIT_SHA" ]]; then args+=(--commit "$COMMIT_SHA"); fi
         if [[ -n "$PARENT_MOVES" ]]; then args+=(--parent-moves "$PARENT_MOVES"); fi
