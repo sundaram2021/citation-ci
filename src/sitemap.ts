@@ -303,11 +303,12 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   };
   const reportedWarnings = () => omittedWarnings ? [...warnings, `${omittedWarnings} additional warning(s) omitted`] : warnings;
   let coverage: SitemapResult['coverage'] = 'complete';
-  const sitemapQueue: { url: URL; depth: number }[] = [];
+  const sitemapQueue: { url: URL; depth: number; parent?: string }[] = [];
   const seenSitemaps = new Set<string>();
   const queuedSitemaps = new Set<string>();
   const parsedSitemaps = new Set<string>();
-  const depthSkipped: URL[] = [];
+  const parsedDepth = new Map<string, number>();
+  const depthSkipped: { url: URL; depth: number; parent?: string }[] = [];
   let retriedDepthSkipped = false;
   const pages = new Map<string, URL>();
   let sitemapDocuments = 0;
@@ -370,7 +371,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       if (seenSitemaps.has(item.url.href) || parsedSitemaps.has(item.url.href)) continue;
       if (item.depth > options.maxDepth) {
         coverage = 'partial'; warn('sitemap nesting depth limit reached');
-        depthSkipped.push(item.url);
+        depthSkipped.push(item);
         continue;
       }
       if (parsedSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break sitemapTraversal; }
@@ -394,6 +395,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       }
       if (parsedSitemaps.has(finalSitemapUrl.href)) { await response?.body?.cancel(); continue; }
       parsedSitemaps.add(finalSitemapUrl.href);
+      parsedDepth.set(finalSitemapUrl.href, item.depth);
       sitemapDocuments++;
       await response?.body?.cancel();
       if (doc.truncated) { coverage = 'partial'; warn(`sitemap ${item.url.pathname} entry or URL length limit reached`); }
@@ -409,7 +411,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
           if (queuedSitemaps.size >= options.maxDocuments) {
             coverage = 'partial'; warn('sitemap document limit reached'); break;
           }
-          sitemapQueue.push({ url, depth: item.depth + 1 });
+          sitemapQueue.push({ url, depth: item.depth + 1, parent: finalSitemapUrl.href });
           queuedSitemaps.add(url.href);
         } else {
           url.hash = '';
@@ -430,15 +432,17 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     // Declared sitemaps can be stale, empty, or filtered down to nothing, so a working /sitemap.xml gets one bounded attempt.
     if (pages.size) break;
     // A parsed root sitemap whose children exceeded the depth limit is retried once from the root.
-    if (!retriedDepthSkipped && parsedSitemaps.has(fallbackUrl.href) && depthSkipped.length) {
+    const rootDepth = parsedDepth.get(fallbackUrl.href);
+    if (!retriedDepthSkipped && rootDepth !== undefined) {
       retriedDepthSkipped = true;
-      for (const url of depthSkipped.splice(0)) {
-        if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href) || parsedSitemaps.has(url.href)) continue;
+      const retried = depthSkipped.splice(0).filter(entry => entry.parent === fallbackUrl.href);
+      for (const entry of retried) {
+        if (seenSitemaps.has(entry.url.href) || queuedSitemaps.has(entry.url.href) || parsedSitemaps.has(entry.url.href)) continue;
         if (queuedSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break; }
-        sitemapQueue.push({ url, depth: 0 });
-        queuedSitemaps.add(url.href);
+        sitemapQueue.push({ url: entry.url, depth: entry.depth - rootDepth });
+        queuedSitemaps.add(entry.url.href);
       }
-      continue;
+      if (retried.length) continue;
     }
     if (!queueFallback()) break;
     coverage = 'partial';

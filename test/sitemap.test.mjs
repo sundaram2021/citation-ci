@@ -804,3 +804,16 @@ test('retries children of a parsed root sitemap that were skipped by depth', asy
   assert.match(found.warnings.join(' '),/nesting depth limit/);
   assert.deepEqual(calls.filter(path=>path==='/sitemap.xml'),['/sitemap.xml']);
 });
+
+test('does not retry sitemaps that are not descendants of the root sitemap', async () => {
+  const calls=[];
+  await assert.rejects(discoverSitemap(origin,{...defaults,maxDepth:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
+    if(url.pathname==='/index.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/deep1.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/deep1.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/deep2.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/sitemap.xml') return response('<urlset/>');
+    return response('<urlset><url><loc>https://docs.example/too-deep</loc></url></urlset>');
+  }),/Sitemap discovery found no eligible pages/);
+  assert.ok(!calls.includes('/deep2.xml'),calls.join(','));
+});

@@ -106,6 +106,18 @@ test('heading discovery excludes legacy named anchors reserved for all mode', as
   assert.equal(explicit[0].state,'ok');
 });
 
+test('commented-out or unsupported charset labels fall back to UTF-8', async t => {
+  for (const head of ['<!-- <meta charset="windows-1252"> -->','<meta charset="not-a-charset">']) {
+    const body=head+'<h2 id="café">Guide</h2>';
+    t.mock.method(globalThis,'fetch',async()=>new Response(Buffer.from(body),
+      {headers:{'content-type':'text/html'}}));
+    const sink=new Set();
+    await inspectDocument([new URL('/guide',origin)],origin,{anchorSink:sink,anchorMode:'headings'});
+    assert.deepEqual([...sink],['café']);
+    t.mock.restoreAll();
+  }
+});
+
 test('anchor discovery honors a meta charset when the header omits one', async t => {
   const body='<meta charset="windows-1252"><h2 id="café">Guide</h2>';
   t.mock.method(globalThis,'fetch',async()=>new Response(Buffer.from(body,'latin1'),

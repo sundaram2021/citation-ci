@@ -65,9 +65,10 @@ function detectCharset(bytes: Buffer) {
   if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) return 'utf-8';
   if (bytes[0] === 0xFF && bytes[1] === 0xFE) return 'utf-16le';
   if (bytes[0] === 0xFE && bytes[1] === 0xFF) return 'utf-16be';
-  const head = bytes.subarray(0, 1024).toString('latin1');
-  const meta = /<meta[^>]+charset\s*=\s*["']?\s*([^"'\s/>;]+)/i.exec(head);
-  return meta?.[1] ?? 'utf-8';
+  const head = bytes.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?-->/g, '');
+  const label = /<meta[^>]+charset\s*=\s*["']?\s*([^"'\s/>;]+)/i.exec(head)?.[1];
+  if (!label) return 'utf-8';
+  try { new TextDecoder(label); return label; } catch { return 'utf-8'; }
 }
 
 function encodableAnchorId(id: string) {
