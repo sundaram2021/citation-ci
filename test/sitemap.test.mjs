@@ -236,6 +236,21 @@ test('marks a capped page inventory as partial and stops adding targets', async 
   assert.match(found.warnings.join(' '),/page limit/);
 });
 
+test('stops queued sitemap traversal as soon as the page cap is confirmed', async () => {
+  const requests=[];
+  const found=await discoverSitemap(origin,{...defaults,maxPages:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); requests.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
+    if(url.pathname==='/index.xml') return response('<sitemapindex><sitemap><loc>/pages.xml</loc></sitemap><sitemap><loc>/slow.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/pages.xml') return response('<urlset><url><loc>https://docs.example/one</loc></url><url><loc>https://docs.example/two</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.equal(found.pages,1);
+  assert.equal(found.coverage,'partial');
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/one']);
+  assert.ok(!requests.includes('/slow.xml'));
+});
+
 test('caps total discovered anchors and reports partial coverage', async () => {
   const xml='<urlset><url><loc>https://docs.example/one</loc></url><url><loc>https://docs.example/two</loc></url></urlset>';
   const found=await discoverSitemap(origin,{...defaults,maxTotalAnchors:1},async(_url,sink)=>{
@@ -381,6 +396,17 @@ test('fails closed for missing and oversized sitemap responses', async () => {
     const url=new URL(input);
     return url.pathname==='/robots.txt'?response('',404):response('x'.repeat(8*1024*1024+1));
   }),/exceeds 8 MiB/);
+});
+
+test('allows HTTP-compressed sitemaps up to the decoded XML limit', async () => {
+  const xml='<urlset><url><loc>https://docs.example/decoded</loc></url><!--'+
+    'x'.repeat(9*1024*1024)+'--></urlset>';
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(xml,200,{'content-encoding':'gzip'});
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/decoded']);
+  assert.equal(found.coverage,'complete');
 });
 
 test('cancels robots and sitemap requests at the request timeout', async () => {

@@ -143,6 +143,8 @@ function eligible(url: URL, origin: URL) {
 async function bodyBytes(response: Response) {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('empty sitemap response');
+  const contentEncoding = response.headers.get('content-encoding');
+  const bodyLimit = contentEncoding && contentEncoding.toLowerCase() !== 'identity' ? MAX_XML_BYTES : MAX_RESPONSE_BYTES;
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -150,7 +152,7 @@ async function bodyBytes(response: Response) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_RESPONSE_BYTES) throw new Error('sitemap response exceeds 8 MiB');
+      if (size > bodyLimit) throw new Error(bodyLimit === MAX_XML_BYTES ? 'sitemap XML exceeds 16 MiB' : 'sitemap response exceeds 8 MiB');
       chunks.push(value);
     }
   } finally {
@@ -158,6 +160,7 @@ async function bodyBytes(response: Response) {
   }
   let bytes = Buffer.concat(chunks);
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (bytes.byteLength > MAX_RESPONSE_BYTES) throw new Error('sitemap response exceeds 8 MiB');
     try { bytes = gunzipSync(bytes, { maxOutputLength: MAX_XML_BYTES }); }
     catch { throw new Error('invalid or oversized gzip sitemap'); }
   }
@@ -256,7 +259,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     queuedSitemaps.add(fallback.href);
   }
 
-  while (sitemapQueue.length) {
+  sitemapTraversal: while (sitemapQueue.length) {
     if (Date.now() >= deadline) { coverage = 'partial'; warn('discovery deadline reached'); break; }
     const item = sitemapQueue.shift()!;
     queuedSitemaps.delete(item.url.href);
@@ -304,7 +307,10 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         }
         if (!pages.has(url.href)) totalPageUrlLength += url.href.length;
         pages.set(url.href, url);
-        if (pages.size > options.maxPages) { coverage = 'partial'; warn('page limit reached'); pages.delete(url.href); totalPageUrlLength -= url.href.length; break; }
+        if (pages.size > options.maxPages) {
+          coverage = 'partial'; warn('page limit reached'); pages.delete(url.href); totalPageUrlLength -= url.href.length;
+          break sitemapTraversal;
+        }
       }
     }
   }

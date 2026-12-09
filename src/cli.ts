@@ -68,7 +68,11 @@ async function main() {
   const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
   if (bypass && (preview.protocol !== 'https:' || !/^[!-~]+$/.test(bypass)))
     throw new Error('Vercel protection bypass requires an HTTPS preview and a valid header value');
-  const previewPolicy = bypass ? {...policy, headers: {'x-vercel-protection-bypass': bypass}} : policy;
+  const previewPolicy = {
+    ...policy,
+    ...(values['auto-discover'] ? { verifyTopAnchor: true } : {}),
+    ...(bypass ? { headers: {'x-vercel-protection-bypass': bypass} } : {})
+  };
   let citations = values.file ? await inventory(production, values.file) : values['source-repo'] ?
     await discover(production, values['source-repo'], values['source-path']) : [];
   let autoDiscovery: Awaited<ReturnType<typeof discoverSitemap>> | undefined;
