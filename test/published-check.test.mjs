@@ -97,3 +97,11 @@ test('deployment workflow uses the reported environment URL without a preview se
   assert.ok(yaml.includes('preview: ${{ github.event.deployment_status.environment_url }}'));
   assert.doesNotMatch(yaml, /secrets\.|actions\/checkout/);
 });
+
+test('PR workflow enforces regressions and uses the exact pull request head', async () => {
+  const yaml = await readFile('examples/workflows/vercel-pr.yml','utf8');
+  assert.match(yaml, /^on: pull_request$/m);
+  assert.match(yaml, /^          mode: enforce$/m);
+  assert.ok(yaml.includes('commit: ${{ github.event.pull_request.head.sha }}'));
+  assert.match(yaml, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+});
