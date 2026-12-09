@@ -641,3 +641,42 @@ test('cancels robots and sitemap requests at the request timeout', async () => {
   await assert.rejects(discoverSitemap(origin,{...defaults,requestTimeout:20,discoveryTimeout:1000},
     async()=>({state:'ok',detail:'HTTP 200'}),slow),/No usable same-origin sitemap/);
 });
+
+test('falls back to /sitemap.xml when every declared sitemap is stale', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /stale.xml');
+    if(url.pathname==='/stale.xml') return response('',404);
+    if(url.pathname==='/sitemap.xml') return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/declared sitemaps were unusable; checked \/sitemap\.xml instead/);
+  assert.deepEqual(calls,['/robots.txt','/stale.xml','/sitemap.xml']);
+});
+
+test('does not refetch a declared /sitemap.xml that already failed', async () => {
+  const calls=[];
+  await assert.rejects(discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /sitemap.xml');
+    return response('',404);
+  }),/No usable same-origin sitemap/);
+  assert.deepEqual(calls,['/robots.txt','/sitemap.xml']);
+});
+
+test('bounds each sitemap diagnostic before retaining it', async () => {
+  const longPath='/stale-'+'x'.repeat(6000)+'.xml';
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: '+longPath);
+    if(url.pathname==='/sitemap.xml') return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+    return response('',404);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'partial');
+  assert.ok(found.warnings.every(warning=>warning.length<=512),found.warnings.map(w=>w.length).join(','));
+  assert.match(found.warnings.join(' '),/checked \/sitemap\.xml instead/);
+});
