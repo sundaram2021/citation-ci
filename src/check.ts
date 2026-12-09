@@ -65,6 +65,7 @@ export type CheckPolicy = {
   anchorSink?: Set<string>;
   anchorFindingSink?: Map<string, Finding>;
   onAnchorLimit?: () => void;
+  onAnchorFailure?: () => void;
   maxAnchors?: number;
   signal?: AbortSignal;
 };
@@ -143,7 +144,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
           } catch (error) {
             if (policy.errorPageMarker) throw error;
             htmlError = unknown(error);
-            if (policy.anchorSink) return all('unknown', 'cannot discover HTML anchors: ' + htmlError.detail);
+            if (policy.anchorSink) policy.onAnchorFailure?.();
           }
         }
         const evaluate = (citation: URL, hash: string, knownAnchor = false): Finding => {

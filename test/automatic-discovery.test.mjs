@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 
-const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false) => {
   const productionBody = oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const sitemapBody = deadlineScenario ? '<urlset><url><loc>https://docs.test/slow</loc></url><url><loc>https://docs.test/docs/guide</loc></url></urlset>' : '<urlset><url><loc>https://docs.test/docs/guide</loc></url></urlset>';
   const slowRoute = deadlineScenario ? `
@@ -20,7 +20,7 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
       ${slowRoute}
       if(url.origin==='https://docs.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response(null,{status:302,headers:{location:'/docs'}})" : fragmentRedirect ? "new Response(null,{status:302,headers:{location:'/docs#api-keys'}})" : `new Response(${productionBody},{headers:{'content-type':'text/html'}})`};
       if(url.origin==='https://docs.test'&&url.pathname==='/docs'&&(${parentRedirect}||${fragmentRedirect})) return new Response(${fragmentRedirect ? "'<h2 id=\"api-keys\">API</h2><h2 id=\"other-section\">Other</h2>'" : "'<h2 id=\"api-keys\">API</h2>'"},{headers:{'content-type':'text/html'}});
-      if(url.origin==='https://preview.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response('',{status:404})" : fragmentRedirect ? "new Response('<h2 id=\"api-keys\">API</h2>',{headers:{'content-type':'text/html'}})" : "new Response('<h2 id=\"missing\">API</h2><div id=\"generated-widget\"></div>',{headers:{'content-type':'text/html'}})"};
+      if(url.origin==='https://preview.test'&&url.pathname==='/docs/guide') return ${previewMissing||parentRedirect ? "new Response('',{status:404})" : fragmentRedirect ? "new Response('<h2 id=\"api-keys\">API</h2>',{headers:{'content-type':'text/html'}})" : "new Response('<h2 id=\"missing\">API</h2><div id=\"generated-widget\"></div>',{headers:{'content-type':'text/html'}})"};
       throw new Error('unexpected request '+url.href);
     };
     process.on('exit',()=>process.stdout.write('\\nHITS:'+JSON.stringify(hits)+'\\n'));`;
@@ -111,13 +111,22 @@ test('Action exposes auto discovery and only forwards discovery defaults when en
   assert.match(action,/args\+\=\(--auto-discover --anchors/);
 });
 
-test('oversized production HTML makes automatic anchor comparison inconclusive',()=>{
+test('oversized production HTML marks anchor discovery partial while preserving page status',()=>{
   const result=run(['--auto-discover','--json'],true);
   assert.equal(result.status,2,result.stderr);
   const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
   assert.equal(data.discovery.coverage,'partial');
   assert.match(data.discovery.warnings.join(' '),/could not be inspected for automatic anchor discovery/);
-  assert.ok(data.rows.some(row=>row.verdict==='inconclusive'));
+  assert.deepEqual(data.rows.map(row=>row.path),['/docs/guide']);
+  assert.equal(data.rows[0].verdict,'pass');
+});
+
+test('anchor discovery failure does not mask a confirmed page regression',()=>{
+  const result=run(['--auto-discover','--json'],true,false,false,false,true);
+  assert.equal(result.status,1,result.stderr);
+  const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
+  assert.equal(data.discovery.coverage,'partial');
+  assert.equal(data.rows.find(row=>row.path==='/docs/guide').verdict,'regression');
 });
 
 test('per-page anchor truncation is surfaced as incomplete automatic discovery',()=>{

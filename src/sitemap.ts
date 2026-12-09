@@ -24,7 +24,7 @@ export type SitemapResult = {
   warnings: string[];
 };
 
-type XmlDocument = { kind: 'urlset' | 'sitemapindex'; locations: string[]; truncated: boolean; invalidLocations: number };
+type XmlDocument = { kind: 'urlset' | 'sitemapindex'; locations: string[]; truncated: boolean; invalidLocations: number; malformedStructure: boolean };
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_XML_BYTES = 16 * 1024 * 1024;
@@ -43,10 +43,11 @@ const MAX_REDIRECTS = 5;
 function parseXml(xml: string): XmlDocument {
   let root = '';
   let rootNamespace = '';
-  const stack: { name: string; namespace: string; text: string; entry: boolean; invalidEntry: boolean; location: boolean; invalidLocation: boolean; hasLocation: boolean }[] = [];
+  const stack: { name: string; namespace: string; text: string; entry: boolean; invalidEntry: boolean; unexpectedRootChild: boolean; location: boolean; invalidLocation: boolean; hasLocation: boolean }[] = [];
   const locations: string[] = [];
   let truncated = false;
   let invalidLocations = 0;
+  let malformedStructure = false;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('doctype', () => { throw new Error('Sitemaps containing a DOCTYPE are not accepted'); });
   parser.on('opentag', tag => {
@@ -63,9 +64,10 @@ function parseXml(xml: string): XmlDocument {
     if (parent?.location) parent.invalidLocation = true;
     const expectedEntry = root === 'urlset' ? 'url' : 'sitemap';
     const directEntryCandidate = stack.length === 1 && parent?.name === root && name === expectedEntry;
+    const unexpectedRootChild = stack.length === 1 && parent?.name === root && namespace === rootNamespace && name !== expectedEntry;
     const entry = stack.length === 1 && parent?.name === root && name === expectedEntry && namespace === rootNamespace;
     const location = name === 'loc' && parent?.entry === true && namespace === rootNamespace;
-    stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, location, invalidLocation: false, hasLocation: false });
+    stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, unexpectedRootChild, location, invalidLocation: false, hasLocation: false });
   });
   parser.on('text', text => {
     const loc = stack.at(-1);
@@ -93,11 +95,11 @@ function parseXml(xml: string): XmlDocument {
       } else if (stack.at(-1)?.entry) truncated = true;
     }
     if (node?.entry && !node.hasLocation) truncated = true;
-    if (node?.invalidEntry) truncated = true;
+    if (node?.invalidEntry || node?.unexpectedRootChild) malformedStructure = true;
   });
   parser.write(xml).close();
   if (stack.length || !['urlset', 'sitemapindex'].includes(root)) throw new Error('Unsupported or malformed sitemap XML');
-  return { kind: root as XmlDocument['kind'], locations, truncated, invalidLocations };
+  return { kind: root as XmlDocument['kind'], locations, truncated, invalidLocations, malformedStructure };
 }
 
 type PathMatcher = (path: string) => boolean;
@@ -194,7 +196,7 @@ function sitemapUrl(raw: string, base: URL, origin: URL) {
 
 export async function discoverSitemap(origin: URL, options: SitemapOptions,
   inspect: (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
-    anchorFindings: Map<string, Finding>) => Promise<Finding>, get: typeof fetch = fetch): Promise<SitemapResult> {
+    anchorFindings: Map<string, Finding>, onAnchorFailure: () => void) => Promise<Finding>, get: typeof fetch = fetch): Promise<SitemapResult> {
   const started = Date.now();
   const deadline = started + options.discoveryTimeout;
   if (options.includePaths.length + options.excludePaths.length > MAX_PATH_FILTERS)
@@ -281,6 +283,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     await response?.body?.cancel();
     if (doc.truncated) { coverage = 'partial'; warn(`sitemap ${item.url.pathname} entry or URL length limit reached`); }
     if (doc.invalidLocations) { coverage = 'partial'; warn('one or more sitemap locations contain child elements'); }
+    if (doc.malformedStructure) { coverage = 'partial'; warn('sitemap contains malformed same-namespace entry structure'); }
     for (const raw of doc.locations) {
       let url: URL;
       try { url = sitemapUrl(raw, finalSitemapUrl, origin); }
@@ -324,18 +327,24 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       const found = new Set<string>();
       const anchorFindings = new Map<string, Finding>();
       let anchorLimitReached = false;
+      let anchorScanFailed = false;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return { url, found, anchorFindings, result: undefined, anchorLimitReached };
+      if (remaining <= 0) return { url, found, anchorFindings, result: undefined, anchorLimitReached, anchorScanFailed };
       const result = await inspect(url, found, AbortSignal.timeout(Math.min(options.requestTimeout, remaining)),
-        () => { anchorLimitReached = true; }, anchorFindings);
-      return { url, found, anchorFindings, result, anchorLimitReached };
+        () => { anchorLimitReached = true; }, anchorFindings, () => { anchorScanFailed = true; });
+      return { url, found, anchorFindings, result, anchorLimitReached, anchorScanFailed };
     }));
     if (Date.now() >= deadline) {
       coverage = 'partial';
       if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');
       deadlineWarningReported = true;
     }
-    for (const { url, found, anchorFindings, result, anchorLimitReached } of inspected) {
+    for (const { url, found, anchorFindings, result, anchorLimitReached, anchorScanFailed } of inspected) {
+      if (anchorScanFailed) {
+        coverage = 'partial';
+        if (!inspectionWarningReported) warn('one or more production pages could not be inspected for automatic anchor discovery');
+        inspectionWarningReported = true;
+      }
       if (!result) {
         coverage = 'partial';
         if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');

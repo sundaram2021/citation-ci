@@ -75,6 +75,28 @@ test('omits sitemap locations that contain child markup and marks coverage parti
   assert.match(found.warnings.join(' '),/locations contain child elements/);
 });
 
+test('marks same-namespace sitemap root wrappers malformed but ignores foreign extensions', async () => {
+  const xml='<urlset xmlns:ext="urn:example"><ext:metadata><url><loc>https://docs.example/extension</loc></url></ext:metadata>'+
+    '<wrapper><url><loc>https://docs.example/hidden</loc></url></wrapper>'+
+    '<url><loc>https://docs.example/visible</loc></url></urlset>';
+  const malformed=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(xml);
+  });
+  assert.deepEqual(malformed.citations.map(c=>c.url.pathname),['/visible']);
+  assert.equal(malformed.coverage,'partial');
+  assert.match(malformed.warnings.join(' '),/malformed same-namespace entry structure/);
+
+  const extensionXml='<urlset xmlns:ext="urn:example"><ext:metadata><url><loc>https://docs.example/extension</loc></url></ext:metadata>'+
+    '<url><loc>https://docs.example/visible</loc></url></urlset>';
+  const extensionOnly=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(extensionXml);
+  });
+  assert.deepEqual(extensionOnly.citations.map(c=>c.url.pathname),['/visible']);
+  assert.equal(extensionOnly.coverage,'complete');
+});
+
 test('strips robots.txt inline comments before parsing sitemap declarations', async () => {
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input);
