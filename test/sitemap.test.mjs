@@ -48,6 +48,62 @@ test('supports gzip sitemap payloads and path include/exclude filters', async ()
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/docs/a']);
 });
 
+test('accepts CDATA locations and ignores locations outside direct same-namespace sitemap entries', async () => {
+  const xml=`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:ext="urn:example">
+    <ext:metadata><url><loc>https://docs.example/metadata-only</loc></url></ext:metadata>
+    <url><ext:loc>https://docs.example/wrong-namespace</ext:loc></url>
+    <url><loc><![CDATA[https://docs.example/cdata]]></loc></url>
+    <url><loc>https://docs.example/plain</loc></url>
+  </urlset>`;
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(xml);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/cdata','/plain']);
+  assert.equal(found.coverage,'partial');
+});
+
+test('strips robots.txt inline comments before parsing sitemap declarations', async () => {
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /declared.xml # primary sitemap');
+    if(url.pathname==='/declared.xml') return response('<urlset><url><loc>https://docs.example/declared</loc></url></urlset>');
+    throw new Error('unexpected fallback request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/declared']);
+});
+
+test('matches adversarial wildcard patterns with bounded glob logic and rejects oversized filters before requests', async () => {
+  const longPath='/docs/'+('a'.repeat(2000))+'z';
+  const xml=`<urlset><url><loc>https://docs.example/ok</loc></url><url><loc>https://docs.example${longPath}</loc></url></urlset>`;
+  const found=await discoverSitemap(origin,{...defaults,includePaths:['/ok','*a'.repeat(100)+'b']},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(xml);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/ok']);
+
+  let requests=0;
+  await assert.rejects(discoverSitemap(origin,{...defaults,includePaths:['x'.repeat(257)]},async()=>({state:'ok',detail:'HTTP 200'}),async()=>{
+    requests++; return response('',404);
+  }),/path filter must contain/);
+  assert.equal(requests,0);
+});
+
+test('charges complete anchor target URLs to the aggregate budget', async () => {
+  const entries=Array.from({length:6},(_,i)=>`<url><loc>https://docs.example/p${i}/${'x'.repeat(8000)}</loc></url>`).join('');
+  const found=await discoverSitemap(origin,defaults,async(_url,sink)=>{
+    for(let i=0;i<200;i++) sink.add('h'+String(i).padStart(3,'0'));
+    return {state:'ok',detail:'HTTP 200'};
+  },async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response('<urlset>'+entries+'</urlset>');
+  });
+  const totalAnchorUrlLength=found.citations.filter(c=>c.url.hash).reduce((total,c)=>total+c.url.href.length,0);
+  assert.ok(totalAnchorUrlLength<=8*1024*1024);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/total automatic anchor URL size limit/);
+});
+
 test('rejects cross-origin sitemap targets and reports partial coverage', async () => {
   const xml='<urlset><url><loc>https://docs.example/ok</loc></url><url><loc>https://elsewhere.example/private</loc></url></urlset>';
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{

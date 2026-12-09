@@ -76,9 +76,10 @@ async function main() {
     autoDiscovery = await discoverSitemap(production, {
       maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
       includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? []
-    }, async (url, anchorSink, signal, onAnchorLimit) => {
+    }, async (url, anchorSink, signal, onAnchorLimit, anchorFindings) => {
       const [finding] = await inspectDocument([url], production, {
         ...policy, anchorSink: anchors === 'none' ? undefined : anchorSink,
+        anchorFindingSink: anchors === 'none' ? undefined : anchorFindings,
         onAnchorLimit, anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal
       });
       return finding;
@@ -99,7 +100,7 @@ async function main() {
     for (const indexes of pending) {
       const urls = indexes.map(i => citations[i].url);
       const [live, next] = await Promise.all([
-        autoDiscovery ? Promise.resolve(indexes.map(i => autoDiscovery!.baseline.get(citations[i].url.href.split('#', 1)[0]) ??
+        autoDiscovery ? Promise.resolve(indexes.map(i => autoDiscovery!.baseline.get(citations[i].url.href) ??
           { state: 'unknown' as const, detail: 'missing production discovery baseline' })) : inspectDocument(urls, production, policy),
         inspectDocument(urls, preview, previewPolicy)
       ]);

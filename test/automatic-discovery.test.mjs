@@ -3,15 +3,16 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 
-const run = (args, oversizedHtml = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false) => {
   const productionBody = oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const transport = `const hits=[];
     globalThis.fetch=async (input,options={})=>{
       const url=new URL(input); hits.push(url.origin+url.pathname);
       if(url.origin==='https://docs.test'&&url.pathname==='/robots.txt') return new Response('Sitemap: /sitemap.xml');
       if(url.origin==='https://docs.test'&&url.pathname==='/sitemap.xml') return new Response('<urlset><url><loc>https://docs.test/docs/guide</loc></url></urlset>');
-      if(url.origin==='https://docs.test'&&url.pathname==='/docs/guide') return new Response(${productionBody},{headers:{'content-type':'text/html'}});
-      if(url.origin==='https://preview.test'&&url.pathname==='/docs/guide') return new Response('<h2 id="missing">API</h2><div id="generated-widget"></div>',{headers:{'content-type':'text/html'}});
+      if(url.origin==='https://docs.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response(null,{status:302,headers:{location:'/docs'}})" : `new Response(${productionBody},{headers:{'content-type':'text/html'}})`};
+      if(url.origin==='https://docs.test'&&url.pathname==='/docs'&&${parentRedirect}) return new Response('<h2 id="api-keys">API</h2>',{headers:{'content-type':'text/html'}});
+      if(url.origin==='https://preview.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response('',{status:404})" : "new Response('<h2 id=\"missing\">API</h2><div id=\"generated-widget\"></div>',{headers:{'content-type':'text/html'}})"};
       throw new Error('unexpected request '+url.href);
     };
     process.on('exit',()=>process.stdout.write('\\nHITS:'+JSON.stringify(hits)+'\\n'));`;
@@ -33,6 +34,18 @@ test('auto discovery catches a removed heading and reuses the production page re
   assert.equal(data.rows.find(row=>row.path==='/docs/guide').verdict,'pass');
   assert.equal(hits.filter(path=>path==='https://docs.test/docs/guide').length,1);
   assert.equal(hits.filter(path=>path==='https://preview.test/docs/guide').length,1);
+});
+
+test('marks a discovered fragment inconclusive when production only inherits it from an undeclared parent redirect',()=>{
+  const result=run(['--auto-discover','--json'],false,true);
+  assert.equal(result.status,2,result.stderr);
+  const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+  const data=JSON.parse(jsonText);
+  const hits=JSON.parse(hitsLine.trim());
+  const anchor=data.rows.find(row=>row.path==='/docs/guide#api-keys');
+  assert.equal(anchor.verdict,'inconclusive');
+  assert.match(anchor.production,/parent page inherits cited anchor/);
+  assert.equal(hits.filter(path=>path==='https://docs.test/docs/guide').length,1);
 });
 
 test('automatic discovery validates limits and rejects combining inventory providers',()=>{

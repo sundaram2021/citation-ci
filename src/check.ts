@@ -63,6 +63,7 @@ export type CheckPolicy = {
   headers?: Record<string, string>;
   anchorMode?: 'headings' | 'all';
   anchorSink?: Set<string>;
+  anchorFindingSink?: Map<string, Finding>;
   onAnchorLimit?: () => void;
   maxAnchors?: number;
   signal?: AbortSignal;
@@ -131,6 +132,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
                 }
                 policy.anchorSink.add(id);
               }
+              if (policy.anchorFindingSink && overrideHash && !ids) ids = anchorIds(body, 'all');
             }
           } catch (error) {
             if (policy.errorPageMarker) throw error;
@@ -138,8 +140,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
             if (policy.anchorSink) return all('unknown', 'cannot discover HTML anchors: ' + htmlError.detail);
           }
         }
-        return citations.map((citation, i): Finding => {
-          const hash = hashes[i];
+        const evaluate = (citation: URL, hash: string, knownAnchor = false): Finding => {
           if (!hash) {
             if (citation.hash) return {state: 'broken', detail: 'redirect discards cited anchor'};
             if (undeclaredParent)
@@ -150,12 +151,25 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
             try { id = decodeURIComponent(hash.slice(1)); } catch { return {state: 'unknown', detail: 'invalid encoded fragment'}; }
             if (id.toLowerCase() !== 'top') {
               if (htmlError) return htmlError;
-              if (!ids?.has(id)) return {state: 'broken', detail: 'missing HTML anchor'};
+              if (!knownAnchor && !ids?.has(id)) return {state: 'broken', detail: 'missing HTML anchor'};
             }
             if (inheritedOnParent) return {state: 'unknown', detail: 'parent page inherits cited anchor: ' + landedPath};
           }
           return {state: 'ok', detail: 'HTTP ' + res.status};
-        });
+        };
+        const findings = citations.map((citation, i) => evaluate(citation, hashes[i]));
+        if (policy.anchorFindingSink && policy.anchorSink) {
+          for (const id of policy.anchorSink) {
+            const target = new URL(source);
+            target.hash = encodeURIComponent(id);
+            let knownAnchor = !overrideHash;
+            if (overrideHash) {
+              try { knownAnchor = decodeURIComponent(overrideHash.slice(1)) === id; } catch { knownAnchor = false; }
+            }
+            policy.anchorFindingSink.set(target.href, evaluate(target, overrideHash ?? target.hash, knownAnchor));
+          }
+        }
+        return findings;
       } finally {
         if (!res.bodyUsed) await res.body?.cancel();
       }

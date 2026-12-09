@@ -35,46 +35,95 @@ const MAX_LOCATION_LENGTH = 8192;
 const MAX_TOTAL_PAGE_URL_LENGTH = 8 * 1024 * 1024;
 const MAX_ANCHOR_LENGTH = 2048;
 const MAX_TOTAL_ANCHOR_URL_LENGTH = 8 * 1024 * 1024;
+const MAX_PATH_FILTERS = 50;
+const MAX_PATH_FILTER_LENGTH = 256;
 const MAX_WARNINGS = 50;
 const MAX_REDIRECTS = 5;
 
 function parseXml(xml: string): XmlDocument {
   let root = '';
-  const stack: { name: string; text: string }[] = [];
+  let rootNamespace = '';
+  const stack: { name: string; namespace: string; text: string; entry: boolean; invalidEntry: boolean; location: boolean; hasLocation: boolean }[] = [];
   const locations: string[] = [];
   let truncated = false;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('doctype', () => { throw new Error('Sitemaps containing a DOCTYPE are not accepted'); });
   parser.on('opentag', tag => {
     if (stack.length >= MAX_XML_DEPTH) throw new Error('sitemap XML nesting depth limit reached');
-    const name = tag.local.toLowerCase();
-    if (!stack.length) root = name;
-    stack.push({ name, text: '' });
+    const name = tag.local;
+    const namespace = tag.uri;
+    if (!stack.length) {
+      root = name;
+      rootNamespace = namespace;
+      if (!['', 'http://www.sitemaps.org/schemas/sitemap/0.9'].includes(rootNamespace))
+        throw new Error('Unsupported sitemap namespace');
+    }
+    const parent = stack.at(-1);
+    const expectedEntry = root === 'urlset' ? 'url' : 'sitemap';
+    const directEntryCandidate = stack.length === 1 && parent?.name === root && name === expectedEntry;
+    const entry = stack.length === 1 && parent?.name === root && name === expectedEntry && namespace === rootNamespace;
+    const location = name === 'loc' && parent?.entry === true && namespace === rootNamespace;
+    stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, location, hasLocation: false });
   });
   parser.on('text', text => {
     const loc = stack.at(-1);
-    if (loc?.name === 'loc') loc.text += text;
+    if (loc?.location) loc.text += text;
+  });
+  parser.on('cdata', text => {
+    const loc = stack.at(-1);
+    if (loc?.location) loc.text += text;
   });
   parser.on('closetag', () => {
     const node = stack.pop();
-    if (node?.name === 'loc' && ['url', 'sitemap'].includes(stack.at(-1)?.name ?? '')) {
+    if (node?.location) {
       const value = node.text.trim();
       if (value) {
+        const entry = stack.at(-1);
+        if (entry?.entry) entry.hasLocation = true;
         if (value.length > MAX_LOCATION_LENGTH || locations.length >= MAX_LOCATIONS_PER_SITEMAP) truncated = true;
         else locations.push(value);
-      }
+      } else if (stack.at(-1)?.entry) truncated = true;
     }
+    if (node?.entry && !node.hasLocation) truncated = true;
+    if (node?.invalidEntry) truncated = true;
   });
   parser.write(xml).close();
   if (stack.length || !['urlset', 'sitemapindex'].includes(root)) throw new Error('Unsupported or malformed sitemap XML');
   return { kind: root as XmlDocument['kind'], locations, truncated };
 }
 
-function matches(path: string, patterns: string[]) {
-  return patterns.some(pattern => {
-    const expression = '^' + pattern.split('*').map(part => part.replace(/[|\\{}()[\]^$+?.]/g, '\\$&')).join('.*') + '$';
-    return new RegExp(expression).test(path);
+type PathMatcher = (path: string) => boolean;
+
+function compilePathMatchers(patterns: string[], name: string): PathMatcher[] {
+  if (patterns.length > MAX_PATH_FILTERS) throw new Error(`at most ${MAX_PATH_FILTERS} path filters are supported`);
+  return patterns.map(pattern => {
+    if (!pattern || pattern.length > MAX_PATH_FILTER_LENGTH)
+      throw new Error(`each ${name} path filter must contain 1 to ${MAX_PATH_FILTER_LENGTH} characters`);
+    const segments = pattern.split('*');
+    const hasWildcard = segments.length > 1;
+    if (!hasWildcard) return (path: string) => path === pattern;
+    const first = segments[0];
+    const last = segments.at(-1)!;
+    return (path: string) => {
+      let cursor = 0;
+      if (first) {
+        if (!path.startsWith(first)) return false;
+        cursor = first.length;
+      }
+      for (let i = 1; i < segments.length - 1; i++) {
+        const segment = segments[i];
+        if (!segment) continue;
+        const found = path.indexOf(segment, cursor);
+        if (found < 0) return false;
+        cursor = found + segment.length;
+      }
+      return !last || (path.endsWith(last) && cursor <= path.length - last.length);
+    };
   });
+}
+
+function matches(path: string, matchers: PathMatcher[]) {
+  return matchers.some(match => match(path));
 }
 
 function eligible(url: URL, origin: URL) {
@@ -134,9 +183,14 @@ function sitemapUrl(raw: string, base: URL, origin: URL) {
 }
 
 export async function discoverSitemap(origin: URL, options: SitemapOptions,
-  inspect: (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void) => Promise<Finding>, get: typeof fetch = fetch): Promise<SitemapResult> {
+  inspect: (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
+    anchorFindings: Map<string, Finding>) => Promise<Finding>, get: typeof fetch = fetch): Promise<SitemapResult> {
   const started = Date.now();
   const deadline = started + options.discoveryTimeout;
+  if (options.includePaths.length + options.excludePaths.length > MAX_PATH_FILTERS)
+    throw new Error(`at most ${MAX_PATH_FILTERS} path filters are supported`);
+  const includeMatchers = compilePathMatchers(options.includePaths, 'include');
+  const excludeMatchers = compilePathMatchers(options.excludePaths, 'exclude');
   const warnings: string[] = [];
   let omittedWarnings = 0;
   const warn = (message: string) => {
@@ -159,7 +213,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       const lines = text.split(/\r?\n/, MAX_ROBOTS_LINES + 1);
       if (lines.length > MAX_ROBOTS_LINES) { coverage = 'partial'; warn('robots.txt line limit reached'); }
       for (const line of lines.slice(0, MAX_ROBOTS_LINES)) {
-        const match = /^\s*sitemap\s*:\s*(.*?)\s*$/i.exec(line);
+        const match = /^\s*sitemap\s*:\s*(.*?)\s*$/i.exec(line.split('#', 1)[0]);
         if (!match) continue;
         if (sitemapQueue.length >= options.maxDocuments) {
           coverage = 'partial'; warn('sitemap document limit reached'); break;
@@ -212,8 +266,8 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         sitemapQueue.push({ url, depth: item.depth + 1 });
       } else {
         url.hash = '';
-        if (options.includePaths.length && !matches(url.pathname, options.includePaths)) continue;
-        if (matches(url.pathname, options.excludePaths)) continue;
+        if (includeMatchers.length && !matches(url.pathname, includeMatchers)) continue;
+        if (matches(url.pathname, excludeMatchers)) continue;
         if (!pages.has(url.href) && totalPageUrlLength + url.href.length > MAX_TOTAL_PAGE_URL_LENGTH) {
           coverage = 'partial'; warn('discovered page URL inventory limit reached'); break;
         }
@@ -240,18 +294,20 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     const batch = pageList.slice(start, start + options.concurrency);
     const inspected = await Promise.all(batch.map(async url => {
       const found = new Set<string>();
+      const anchorFindings = new Map<string, Finding>();
       let anchorLimitReached = false;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return { url, found, result: undefined, anchorLimitReached };
-      const result = await inspect(url, found, AbortSignal.timeout(Math.min(options.requestTimeout, remaining)), () => { anchorLimitReached = true; });
-      return { url, found, result, anchorLimitReached };
+      if (remaining <= 0) return { url, found, anchorFindings, result: undefined, anchorLimitReached };
+      const result = await inspect(url, found, AbortSignal.timeout(Math.min(options.requestTimeout, remaining)),
+        () => { anchorLimitReached = true; }, anchorFindings);
+      return { url, found, anchorFindings, result, anchorLimitReached };
     }));
     if (Date.now() >= deadline) {
       coverage = 'partial';
       if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');
       deadlineWarningReported = true;
     }
-    for (const { url, found, result, anchorLimitReached } of inspected) {
+    for (const { url, found, anchorFindings, result, anchorLimitReached } of inspected) {
       if (!result) {
         coverage = 'partial';
         if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');
@@ -290,7 +346,10 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
           anchorLimitReported = true;
           continue;
         }
-        if (totalAnchorUrlLength + encodedLength > MAX_TOTAL_ANCHOR_URL_LENGTH) {
+        const target = new URL(url);
+        target.hash = encodeURIComponent(id);
+        const targetUrlLength = target.href.length;
+        if (totalAnchorUrlLength + targetUrlLength > MAX_TOTAL_ANCHOR_URL_LENGTH) {
           coverage = 'partial';
           if (!totalAnchorLengthWarningReported) warn('total automatic anchor URL size limit reached');
           totalAnchorLengthWarningReported = true;
@@ -298,7 +357,8 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         }
         selected.add(id);
         remainingAnchors--;
-        totalAnchorUrlLength += encodedLength;
+        totalAnchorUrlLength += targetUrlLength;
+        baseline.set(target.href, anchorFindings.get(target.href) ?? result);
       }
       pageAnchors.set(url.href, selected);
     }
