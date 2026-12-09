@@ -24,7 +24,7 @@ export type SitemapResult = {
   warnings: string[];
 };
 
-type XmlDocument = { kind: 'urlset' | 'sitemapindex'; locations: string[]; truncated: boolean };
+type XmlDocument = { kind: 'urlset' | 'sitemapindex'; locations: string[]; truncated: boolean; invalidLocations: number };
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_XML_BYTES = 16 * 1024 * 1024;
@@ -43,9 +43,10 @@ const MAX_REDIRECTS = 5;
 function parseXml(xml: string): XmlDocument {
   let root = '';
   let rootNamespace = '';
-  const stack: { name: string; namespace: string; text: string; entry: boolean; invalidEntry: boolean; location: boolean; hasLocation: boolean }[] = [];
+  const stack: { name: string; namespace: string; text: string; entry: boolean; invalidEntry: boolean; location: boolean; invalidLocation: boolean; hasLocation: boolean }[] = [];
   const locations: string[] = [];
   let truncated = false;
+  let invalidLocations = 0;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('doctype', () => { throw new Error('Sitemaps containing a DOCTYPE are not accepted'); });
   parser.on('opentag', tag => {
@@ -59,11 +60,12 @@ function parseXml(xml: string): XmlDocument {
         throw new Error('Unsupported sitemap namespace');
     }
     const parent = stack.at(-1);
+    if (parent?.location) parent.invalidLocation = true;
     const expectedEntry = root === 'urlset' ? 'url' : 'sitemap';
     const directEntryCandidate = stack.length === 1 && parent?.name === root && name === expectedEntry;
     const entry = stack.length === 1 && parent?.name === root && name === expectedEntry && namespace === rootNamespace;
     const location = name === 'loc' && parent?.entry === true && namespace === rootNamespace;
-    stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, location, hasLocation: false });
+    stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, location, invalidLocation: false, hasLocation: false });
   });
   parser.on('text', text => {
     const loc = stack.at(-1);
@@ -76,6 +78,12 @@ function parseXml(xml: string): XmlDocument {
   parser.on('closetag', () => {
     const node = stack.pop();
     if (node?.location) {
+      if (node.invalidLocation) {
+        invalidLocations++;
+        const entry = stack.at(-1);
+        if (entry?.entry) entry.hasLocation = true;
+        return;
+      }
       const value = node.text.trim();
       if (value) {
         const entry = stack.at(-1);
@@ -89,7 +97,7 @@ function parseXml(xml: string): XmlDocument {
   });
   parser.write(xml).close();
   if (stack.length || !['urlset', 'sitemapindex'].includes(root)) throw new Error('Unsupported or malformed sitemap XML');
-  return { kind: root as XmlDocument['kind'], locations, truncated };
+  return { kind: root as XmlDocument['kind'], locations, truncated, invalidLocations };
 }
 
 type PathMatcher = (path: string) => boolean;
@@ -175,9 +183,11 @@ async function getSameOrigin(url: URL, origin: URL, deadline: number, timeout: n
 }
 
 function sitemapUrl(raw: string, base: URL, origin: URL) {
+  if (raw.length > MAX_LOCATION_LENGTH) throw new Error(`sitemap URL exceeds ${MAX_LOCATION_LENGTH} characters`);
   let url: URL;
   try { url = new URL(raw, base); }
   catch { throw new Error('invalid sitemap URL'); }
+  if (url.href.length > MAX_LOCATION_LENGTH) throw new Error(`sitemap URL exceeds ${MAX_LOCATION_LENGTH} characters`);
   if (!eligible(url, origin) || url.hash) throw new Error('cross-origin or invalid sitemap URL rejected: ' + url.origin);
   return url;
 }
@@ -270,6 +280,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     sitemapDocuments++;
     await response?.body?.cancel();
     if (doc.truncated) { coverage = 'partial'; warn(`sitemap ${item.url.pathname} entry or URL length limit reached`); }
+    if (doc.invalidLocations) { coverage = 'partial'; warn('one or more sitemap locations contain child elements'); }
     for (const raw of doc.locations) {
       let url: URL;
       try { url = sitemapUrl(raw, finalSitemapUrl, origin); }

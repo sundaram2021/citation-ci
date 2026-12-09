@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 
-const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false) => {
   const productionBody = oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const sitemapBody = deadlineScenario ? '<urlset><url><loc>https://docs.test/slow</loc></url><url><loc>https://docs.test/docs/guide</loc></url></urlset>' : '<urlset><url><loc>https://docs.test/docs/guide</loc></url></urlset>';
   const slowRoute = deadlineScenario ? `
@@ -18,9 +18,9 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
       if(url.origin==='https://docs.test'&&url.pathname==='/robots.txt') return new Response('Sitemap: /sitemap.xml');
       if(url.origin==='https://docs.test'&&url.pathname==='/sitemap.xml') return new Response(${JSON.stringify(sitemapBody)});
       ${slowRoute}
-      if(url.origin==='https://docs.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response(null,{status:302,headers:{location:'/docs'}})" : `new Response(${productionBody},{headers:{'content-type':'text/html'}})`};
-      if(url.origin==='https://docs.test'&&url.pathname==='/docs'&&${parentRedirect}) return new Response('<h2 id="api-keys">API</h2>',{headers:{'content-type':'text/html'}});
-      if(url.origin==='https://preview.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response('',{status:404})" : "new Response('<h2 id=\"missing\">API</h2><div id=\"generated-widget\"></div>',{headers:{'content-type':'text/html'}})"};
+      if(url.origin==='https://docs.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response(null,{status:302,headers:{location:'/docs'}})" : fragmentRedirect ? "new Response(null,{status:302,headers:{location:'/docs#api-keys'}})" : `new Response(${productionBody},{headers:{'content-type':'text/html'}})`};
+      if(url.origin==='https://docs.test'&&url.pathname==='/docs'&&(${parentRedirect}||${fragmentRedirect})) return new Response(${fragmentRedirect ? "'<h2 id=\"api-keys\">API</h2><h2 id=\"other-section\">Other</h2>'" : "'<h2 id=\"api-keys\">API</h2>'"},{headers:{'content-type':'text/html'}});
+      if(url.origin==='https://preview.test'&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response('',{status:404})" : fragmentRedirect ? "new Response('<h2 id=\"api-keys\">API</h2>',{headers:{'content-type':'text/html'}})" : "new Response('<h2 id=\"missing\">API</h2><div id=\"generated-widget\"></div>',{headers:{'content-type':'text/html'}})"};
       throw new Error('unexpected request '+url.href);
     };
     process.on('exit',()=>process.stdout.write('\\nHITS:'+JSON.stringify(hits)+'\\n'));`;
@@ -66,6 +66,14 @@ test('skips preview requests for pages that discovery could not inspect before i
   assert.equal(uninspected.verdict,'inconclusive');
   assert.match(uninspected.preview,/preview inspection skipped/);
   assert.equal(hits.filter(path=>path==='https://preview.test/docs/guide').length,0);
+});
+
+test('does not generate sibling anchors for a fragment-replacing source redirect',()=>{
+  const result=run(['--auto-discover','--json'],false,false,false,true);
+  assert.equal(result.status,0,result.stderr);
+  const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
+  assert.deepEqual(data.rows.map(row=>row.path).sort(),['/docs/guide','/docs/guide#api-keys']);
+  assert.ok(data.rows.every(row=>row.verdict==='pass'));
 });
 
 test('automatic discovery validates limits and rejects combining inventory providers',()=>{

@@ -115,6 +115,11 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
         let ids: Set<string> | undefined;
         let htmlError: Finding | undefined;
         const hashes = citations.map(url => overrideHash ?? url.hash);
+        let explicitLandingAnchor: string | undefined;
+        if (overrideHash !== undefined) {
+          try { explicitLandingAnchor = decodeURIComponent(overrideHash.slice(1)); }
+          catch { explicitLandingAnchor = ''; }
+        }
         const needsIds = hashes.some(hash => hash && hash.toLowerCase() !== '#top' && !hash.includes(':~:'));
         if (html && (needsIds || policy.errorPageMarker || policy.anchorSink)) {
           try {
@@ -125,6 +130,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
             if (policy.anchorSink) {
               const discovered = anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings');
               for (const id of discovered) {
+                if (overrideHash !== undefined && id !== explicitLandingAnchor) continue;
                 if (policy.anchorSink.has(id)) continue;
                 if (policy.anchorSink.size >= (policy.maxAnchors ?? 200)) {
                   policy.onAnchorLimit?.();
@@ -132,7 +138,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
                 }
                 policy.anchorSink.add(id);
               }
-              if (policy.anchorFindingSink && overrideHash && !ids) ids = anchorIds(body, 'all');
+              if (policy.anchorFindingSink && overrideHash !== undefined && !ids) ids = anchorIds(body, 'all');
             }
           } catch (error) {
             if (policy.errorPageMarker) throw error;
@@ -162,10 +168,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
           for (const id of policy.anchorSink) {
             const target = new URL(source);
             target.hash = encodeURIComponent(id);
-            let knownAnchor = !overrideHash;
-            if (overrideHash) {
-              try { knownAnchor = decodeURIComponent(overrideHash.slice(1)) === id; } catch { knownAnchor = false; }
-            }
+            const knownAnchor = overrideHash === undefined || explicitLandingAnchor === id;
             policy.anchorFindingSink.set(target.href, evaluate(target, overrideHash ?? target.hash, knownAnchor));
           }
         }

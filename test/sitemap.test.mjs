@@ -63,6 +63,18 @@ test('accepts CDATA locations and ignores locations outside direct same-namespac
   assert.equal(found.coverage,'partial');
 });
 
+test('omits sitemap locations that contain child markup and marks coverage partial', async () => {
+  const xml='<urlset><url><loc>https://docs.example/good</loc></url>'+
+    '<url><loc>https://docs.example/prefix<b>hidden</b>tail</loc></url></urlset>';
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(xml);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/good']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/locations contain child elements/);
+});
+
 test('strips robots.txt inline comments before parsing sitemap declarations', async () => {
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input);
@@ -268,6 +280,29 @@ test('bounds individual sitemap URLs and caps retained warnings', async () => {
   assert.equal(found.coverage,'partial');
   assert.ok(found.warnings.length<=51);
   assert.match(found.warnings.at(-1),/additional warning\(s\) omitted/);
+});
+
+test('caps normalized sitemap URLs from page entries and robots directives', async () => {
+  const expanded='https://docs.example/'+('é'.repeat(3000));
+  const pageXml='<urlset><url><loc>https://docs.example/good</loc></url><url><loc>'+expanded+'</loc></url></urlset>';
+  const pageRun=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(pageXml);
+  });
+  assert.deepEqual(pageRun.citations.map(c=>c.url.pathname),['/good']);
+  assert.equal(pageRun.coverage,'partial');
+  assert.match(pageRun.warnings.join(' '),/sitemap URL exceeds 8192 characters/);
+
+  const robotsCalls=[];
+  const robotsRun=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); robotsCalls.push(url.href);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /'+('é'.repeat(3000)));
+    return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+  });
+  assert.deepEqual(robotsRun.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(robotsRun.coverage,'partial');
+  assert.match(robotsRun.warnings.join(' '),/sitemap URL exceeds 8192 characters/);
+  assert.deepEqual(robotsCalls,['https://docs.example/robots.txt','https://docs.example/sitemap.xml']);
 });
 
 test('caps robots.txt line processing and reports partial coverage', async () => {
