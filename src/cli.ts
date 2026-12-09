@@ -148,21 +148,32 @@ async function main() {
   console.log(values.json ? JSON.stringify({ summary, discovery: discoveryReport, rows }, null, 2) : report);
   if (process.env.GITHUB_STEP_SUMMARY) {
     const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const short = (s: string, limit: number) => escape(s.length > limit ? s.slice(0, limit - 1) + '…' : s);
     const findings = rows.filter(r => !['pass','fixed'].includes(r.verdict));
     const notice = 'Additional findings omitted. See the workflow log for the full list.\n';
-    let report = '## Citation CI\n\n' + summary + discoveryLines.replaceAll('\n', '\n\n') + '\n\n';
+    const summaryLimit = 100000;
+    const warningText = autoDiscovery?.warnings.join('; ') ?? '';
+    const warningSummary = warningText.length > 500 ? warningText.slice(0, 500) + '… [truncated; full diagnostics in workflow log]' : warningText;
+    const summaryDiscoveryLines = autoDiscovery ? `\nDiscovery: sitemap, ${autoDiscovery.sitemapDocuments} sitemap documents, ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors, ${autoDiscovery.coverage} coverage` +
+      (warningText ? `\nWarnings (${autoDiscovery.warnings.length}): ${escape(warningSummary)}` : '') : '';
+    let report = '## Citation CI\n\n' + summary + summaryDiscoveryLines.replaceAll('\n', '\n\n') + '\n\n';
+    if (report.length > summaryLimit - (findings.length ? 16384 : notice.length))
+      report = '## Citation CI\n\n' + short(summary, 512) + '\n\n';
     let shown = 0;
     for (const r of findings.slice(0, 100)) {
-      const sources = (r.sources ?? []).slice(0,3).map(s=>`<a href="${escape(s.permalink).replaceAll('"','&quot;')}">${escape(s.repo+'/'+s.path)}:${s.line}</a>`);
-      const entry = `<p><b>${r.verdict}</b> <code>${escape(r.path)}</code> — live: ${escape(r.production)}; preview: ${escape(r.preview)}` +
-        (sources.length ? '<br>Published in: '+sources.join(', ') : '') +
+      const source = r.sources?.[0];
+      const sourceLabel = source ? short(`${source.repo}/${source.path}:${source.line}`, 256) : '';
+      const sourceLink = source ? (source.permalink.length <= 512 ?
+        `<br>Published in: <a href="${escape(source.permalink).replaceAll('"','&quot;')}">${sourceLabel}</a>` : `<br>Published in: ${sourceLabel}`) : '';
+      const entry = `<p><b>${r.verdict}</b> <code>${short(r.path, 512)}</code> — live: ${short(r.production, 512)}; preview: ${short(r.preview, 512)}` +
+        sourceLink +
         (r.verdict === 'regression' && r.preview === 'missing HTML anchor' ? '<br>Restore the anchor or redirect to its replacement.' : '') + '</p>';
       const reserve = shown + 1 < findings.length ? notice.length : 0;
-      if (report.length + entry.length + 1 + reserve > 100000) break;
+      if (report.length + entry.length + 1 + reserve > summaryLimit) break;
       report += entry + '\n';
       shown++;
     }
-    if (shown < findings.length) report += notice;
+    if (shown < findings.length && report.length + notice.length <= summaryLimit) report += notice;
     await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
   }
   if (process.env.CITATION_COMMENT_FILE) {

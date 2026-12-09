@@ -54,6 +54,12 @@ function parseXml(xml: string): XmlDocument {
   let sitemapIndexEntries = 0;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('doctype', () => { throw new Error('Sitemaps containing a DOCTYPE are not accepted'); });
+  const appendText = (text: string) => {
+    const node = stack.at(-1);
+    if (node?.location) node.text += text;
+    else if (node && node.namespace === rootNamespace && (node.name === root || node.entry) && text.trim())
+      malformedStructure = true;
+  };
   parser.on('opentag', tag => {
     if (stack.length >= MAX_XML_DEPTH) throw new Error('sitemap XML nesting depth limit reached');
     const name = tag.local;
@@ -74,14 +80,8 @@ function parseXml(xml: string): XmlDocument {
     const location = name === 'loc' && parent?.entry === true && namespace === rootNamespace;
     stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, unexpectedRootChild, location, invalidLocation: false, hasLocation: false });
   });
-  parser.on('text', text => {
-    const loc = stack.at(-1);
-    if (loc?.location) loc.text += text;
-  });
-  parser.on('cdata', text => {
-    const loc = stack.at(-1);
-    if (loc?.location) loc.text += text;
-  });
+  parser.on('text', appendText);
+  parser.on('cdata', appendText);
   parser.on('closetag', () => {
     const node = stack.pop();
     if (node?.location) {
@@ -173,7 +173,8 @@ async function bodyBytes(response: Response) {
       else throw new Error('unsupported sitemap content-encoding');
     }
     for (const encoding of normalized.reverse()) bytes = await decodeCompressed(bytes, encoding);
-  } else if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+  }
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
     bytes = await decodeCompressed(bytes, 'gzip');
   }
   if (bytes.byteLength > MAX_XML_BYTES) throw new Error('sitemap XML exceeds 16 MiB');
@@ -291,8 +292,10 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       for (const line of lines.slice(0, MAX_ROBOTS_LINES)) {
         const match = /^\s*sitemap\s*:\s*(.*?)\s*$/i.exec(line.split('#', 1)[0]);
         if (!match) continue;
+        const directive = match[1].trim();
+        if (!directive) continue;
         try {
-          const url = sitemapUrl(match[1], finalRobotsUrl, origin);
+          const url = sitemapUrl(directive, finalRobotsUrl, origin);
           if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href)) continue;
           if (seenSitemaps.size + queuedSitemaps.size >= options.maxDocuments) {
             coverage = 'partial'; warn('sitemap document limit reached'); break;

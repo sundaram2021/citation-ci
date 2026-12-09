@@ -5,9 +5,9 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
-const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false) => {
   const productionBody = topAnchor ? "'<h1 id=\"top\">Top</h1>'" : oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
-  const sitemapPaths = deadlineScenario ? ['/slow','/docs/guide'] : ['/docs/guide'];
+  const sitemapPaths = summaryStorm ? "Array.from({length:35},(_,i)=>'/missing-'+i+'.xml?noise='+'w'.repeat(7000))" : JSON.stringify(deadlineScenario ? ['/slow','/docs/guide'] : ['/docs/guide']);
   const slowRoute = deadlineScenario ? `
       if(url.origin===productionOrigin&&url.pathname==='/slow') return new Promise((_resolve,reject)=>{
         const timer=setTimeout(()=>reject(new Error('slow fixture did not time out')),2000);
@@ -21,14 +21,16 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
     const productionServer=createServer((req,res)=>{
       if(req.url==='/robots.txt') return res.writeHead(404).end();
       if(req.url==='/sitemap.xml') { res.writeHead(200,{'content-type':'application/xml'}); if(${deadlineBeforeFirstPage}) deadlineExpired=true; res.end(sitemapBody); return; }
+      if(${summaryStorm}&&req.url==='/real-sitemap.xml') { res.writeHead(200,{'content-type':'application/xml'}); res.end(realSitemapBody); return; }
       res.writeHead(404).end();
     });
     await new Promise(resolve=>productionServer.listen(0,'127.0.0.1',resolve));
     productionServer.unref();
     const productionOrigin='http://127.0.0.1:'+productionServer.address().port;
     const previewOrigin='https://preview.test';
-    const sitemapPaths=${JSON.stringify(sitemapPaths)};
-    const sitemapBody='<urlset>'+sitemapPaths.map(path=>'<url><loc>'+productionOrigin+path+'</loc></url>').join('')+'</urlset>';
+    const sitemapPaths=${sitemapPaths};
+    const realSitemapBody='<urlset><url><loc>'+productionOrigin+'/docs/guide</loc></url></urlset>';
+    const sitemapBody=${summaryStorm ? "'<sitemapindex><sitemap><loc>'+productionOrigin+'/real-sitemap.xml</loc></sitemap>'+sitemapPaths.map(path=>'<sitemap><loc>'+productionOrigin+path+'</loc></sitemap>').join('')+'</sitemapindex>'" : "'<urlset>'+sitemapPaths.map(path=>'<url><loc>'+productionOrigin+path+'</loc></url>').join('')+'</urlset>'"};
     process.argv[process.argv.indexOf('--production')+1]=productionOrigin;
     process.argv[process.argv.indexOf('--preview')+1]=previewOrigin;
     const hits=[];
@@ -44,8 +46,10 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
     };
     process.on('exit',()=>process.stdout.write('\\nHITS:'+JSON.stringify(hits)+'\\n'));`;
   const init='data:text/javascript;base64,'+Buffer.from(transport).toString('base64');
-  return spawnSync(process.execPath,['--import',init,'src/cli.ts','--production','http://127.0.0.1:1','--preview','http://127.0.0.1:2',...args],
-    {encoding:'utf8',env:outputFile?{...process.env,GITHUB_OUTPUT:outputFile}:process.env});
+  const env={...process.env};
+  if(outputFile) env.GITHUB_OUTPUT=outputFile;
+  if(summaryFile) env.GITHUB_STEP_SUMMARY=summaryFile;
+  return spawnSync(process.execPath,['--import',init,'src/cli.ts','--production','http://127.0.0.1:1','--preview','http://127.0.0.1:2',...args],{encoding:'utf8',env});
 };
 
 test('auto discovery catches a removed heading and reuses the production page response',()=>{
@@ -165,6 +169,24 @@ test('automatic discovery validates limits and rejects combining inventory provi
   const mixed=run(['--auto-discover','--file','citations.txt']);
   assert.equal(mixed.status,2);
   assert.match(mixed.stderr,/^Citation CI: node src\/cli/);
+});
+
+test('bounds large discovery warnings while preserving confirmed regressions in the step summary',async()=>{
+  const outputDir=await mkdtemp(join(tmpdir(),'citation-ci-summary-'));
+  try {
+    const summaryFile=join(outputDir,'github-summary');
+    const result=run(['--auto-discover','--json'],false,false,false,false,false,false,false,undefined,false,summaryFile,true);
+    assert.equal(result.status,1,result.stderr);
+    const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
+    assert.equal(data.rows.find(row=>row.path==='/docs/guide#api-keys').verdict,'regression');
+    const summary=await readFile(summaryFile,'utf8');
+    assert.ok(summary.length<100000,`summary was ${summary.length} characters`);
+    assert.match(summary,/Warnings \(35\)/);
+    assert.match(summary,/truncated; full diagnostics in workflow log/);
+    assert.match(summary,/<b>regression<\/b>/);
+  } finally {
+    await rm(outputDir,{recursive:true,force:true});
+  }
 });
 
 test('none and all anchor policies change targets predictably',()=>{

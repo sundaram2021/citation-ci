@@ -66,6 +66,18 @@ test('accepts CDATA locations and ignores locations outside direct same-namespac
   assert.equal(found.coverage,'partial');
 });
 
+test('marks stray root and entry text or CDATA as partial without dropping valid locations', async () => {
+  const xml='<urlset>root text<![CDATA[root cdata]]><url>entry text<![CDATA[entry cdata]]>'+
+    '<loc>https://docs.example/visible</loc></url></urlset>';
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(xml);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/visible']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/malformed same-namespace entry structure/);
+});
+
 test('omits sitemap locations that contain child markup and marks coverage partial', async () => {
   const xml='<urlset><url><loc>https://docs.example/good</loc></url>'+
     '<url><loc>https://docs.example/prefix<b>hidden</b>tail</loc></url></urlset>';
@@ -108,6 +120,19 @@ test('strips robots.txt inline comments before parsing sitemap declarations', as
     throw new Error('unexpected fallback request '+url.href);
   });
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/declared']);
+});
+
+test('ignores blank robots sitemap directives and falls back to /sitemap.xml', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap:\nSitemap: # comment only\n');
+    if(url.pathname==='/sitemap.xml') return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'complete');
+  assert.deepEqual(calls,['/robots.txt','/sitemap.xml']);
 });
 
 test('treats robots.txt 204 as empty and checks the fallback sitemap completely', async () => {
@@ -475,6 +500,17 @@ test('decodes real HTTP compression while enforcing the decoded XML limit', asyn
     assert.deepEqual(found.citations.map(c=>c.url.pathname),['/decoded']);
     assert.equal(found.coverage,'complete');
   }
+});
+
+test('decompresses an HTTP-compressed gzip sitemap file before parsing XML', async () => {
+  const xml=Buffer.from('<urlset><url><loc>https://docs.example/nested-gzip</loc></url></urlset>');
+  const compressed=brotliCompressSync(gzipSync(xml));
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',404):response(compressed,200,{'content-encoding':'br'});
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/nested-gzip']);
+  assert.equal(found.coverage,'complete');
 });
 
 test('rejects decoded XML above 16 MiB after valid compression', async () => {
