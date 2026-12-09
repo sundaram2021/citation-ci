@@ -8,7 +8,6 @@ import {tmpdir} from 'node:os';
 const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false) => {
   const productionBody = topAnchor ? "'<h1 id=\"top\">Top</h1>'" : oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const sitemapPaths = deadlineScenario ? ['/slow','/docs/guide'] : ['/docs/guide'];
-  const sitemapDelay = deadlineBeforeFirstPage ? 'setTimeout(()=>res.end(sitemapBody),900);' : 'res.end(sitemapBody);';
   const slowRoute = deadlineScenario ? `
       if(url.origin===productionOrigin&&url.pathname==='/slow') return new Promise((_resolve,reject)=>{
         const timer=setTimeout(()=>reject(new Error('slow fixture did not time out')),2000);
@@ -16,9 +15,12 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
         options.signal?.addEventListener('abort',()=>{clearTimeout(timer);reject(options.signal.reason);},{once:true});
       });` : '';
   const transport = `import {createServer} from 'node:http';
+    let deadlineExpired=false;
+    const originalDateNow=Date.now;
+    Date.now=()=>originalDateNow()+(deadlineExpired?2000:0);
     const productionServer=createServer((req,res)=>{
       if(req.url==='/robots.txt') return res.writeHead(404).end();
-      if(req.url==='/sitemap.xml') { res.writeHead(200,{'content-type':'application/xml'}); ${sitemapDelay} return; }
+      if(req.url==='/sitemap.xml') { res.writeHead(200,{'content-type':'application/xml'}); if(${deadlineBeforeFirstPage}) deadlineExpired=true; res.end(sitemapBody); return; }
       res.writeHead(404).end();
     });
     await new Promise(resolve=>productionServer.listen(0,'127.0.0.1',resolve));
@@ -26,8 +28,7 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
     const productionOrigin='http://127.0.0.1:'+productionServer.address().port;
     const previewOrigin='https://preview.test';
     const sitemapPaths=${JSON.stringify(sitemapPaths)};
-    const sitemapComment=${deadlineBeforeFirstPage ? "'<!--'+'x'.repeat(7.5*1024*1024)+'-->'" : "''"};
-    const sitemapBody='<urlset>'+sitemapComment+sitemapPaths.map(path=>'<url><loc>'+productionOrigin+path+'</loc></url>').join('')+'</urlset>';
+    const sitemapBody='<urlset>'+sitemapPaths.map(path=>'<url><loc>'+productionOrigin+path+'</loc></url>').join('')+'</urlset>';
     process.argv[process.argv.indexOf('--production')+1]=productionOrigin;
     process.argv[process.argv.indexOf('--preview')+1]=previewOrigin;
     const hits=[];
