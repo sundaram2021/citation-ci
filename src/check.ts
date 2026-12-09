@@ -118,9 +118,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
         let ids: Set<string> | undefined;
         let htmlError: Finding | undefined;
         const hashes = citations.map(url => overrideHash ?? url.hash);
-        const requiresTopAnchor = (citation: URL) => policy.verifyTopAnchor &&
-          citation.hash.toLowerCase() === '#top' &&
-          (overrideHash === undefined || overrideHash.toLowerCase() === '#top');
+        const requiresAnchorCheck = (citation: URL) => policy.verifyTopAnchor && Boolean(citation.hash);
         let explicitLandingAnchor: string | undefined;
         if (overrideHash !== undefined) {
           try { explicitLandingAnchor = decodeURIComponent(overrideHash.slice(1)); }
@@ -128,7 +126,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
         }
         const needsIds = citations.some((citation, index) => {
           const hash = hashes[index];
-          return Boolean(hash && (requiresTopAnchor(citation) || hash.toLowerCase() !== '#top') && !hash.includes(':~:'));
+          return Boolean(hash && (requiresAnchorCheck(citation) || hash.toLowerCase() !== '#top') && !hash.includes(':~:'));
         });
         if (html && (needsIds || policy.errorPageMarker || policy.anchorSink)) {
           try {
@@ -164,7 +162,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
             if (!html || hash.includes(':~:')) return {state: 'unknown', detail: 'unsupported fragment type'};
             let id: string;
             try { id = decodeURIComponent(hash.slice(1)); } catch { return {state: 'unknown', detail: 'invalid encoded fragment'}; }
-            if (id.toLowerCase() !== 'top' || requiresTopAnchor(citation)) {
+            if (id.toLowerCase() !== 'top' || requiresAnchorCheck(citation)) {
               if (htmlError) return htmlError;
               if (!knownAnchor && !ids?.has(id)) return {state: 'broken', detail: 'missing HTML anchor'};
             }

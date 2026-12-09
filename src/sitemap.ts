@@ -1,4 +1,7 @@
-import { gunzipSync } from 'node:zlib';
+import * as http from 'node:http';
+import * as https from 'node:https';
+import { Readable } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { SaxesParser } from 'saxes';
 import type { Citation, Finding } from './check.ts';
 
@@ -24,7 +27,7 @@ export type SitemapResult = {
   warnings: string[];
 };
 
-type XmlDocument = { kind: 'urlset' | 'sitemapindex'; locations: string[]; truncated: boolean; invalidLocations: number; malformedStructure: boolean };
+type XmlDocument = { kind: 'urlset' | 'sitemapindex'; locations: string[]; truncated: boolean; invalidLocations: number; malformedStructure: boolean; emptyIndex: boolean };
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_XML_BYTES = 16 * 1024 * 1024;
@@ -48,6 +51,7 @@ function parseXml(xml: string): XmlDocument {
   let truncated = false;
   let invalidLocations = 0;
   let malformedStructure = false;
+  let sitemapIndexEntries = 0;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('doctype', () => { throw new Error('Sitemaps containing a DOCTYPE are not accepted'); });
   parser.on('opentag', tag => {
@@ -66,6 +70,7 @@ function parseXml(xml: string): XmlDocument {
     const directEntryCandidate = stack.length === 1 && parent?.name === root && name === expectedEntry;
     const unexpectedRootChild = stack.length === 1 && parent?.name === root && namespace === rootNamespace && name !== expectedEntry;
     const entry = stack.length === 1 && parent?.name === root && name === expectedEntry && namespace === rootNamespace;
+    if (entry && root === 'sitemapindex') sitemapIndexEntries++;
     const location = name === 'loc' && parent?.entry === true && namespace === rootNamespace;
     stack.push({ name, namespace, text: '', entry, invalidEntry: directEntryCandidate && !entry, unexpectedRootChild, location, invalidLocation: false, hasLocation: false });
   });
@@ -99,7 +104,8 @@ function parseXml(xml: string): XmlDocument {
   });
   parser.write(xml).close();
   if (stack.length || !['urlset', 'sitemapindex'].includes(root)) throw new Error('Unsupported or malformed sitemap XML');
-  return { kind: root as XmlDocument['kind'], locations, truncated, invalidLocations, malformedStructure };
+  return { kind: root as XmlDocument['kind'], locations, truncated, invalidLocations, malformedStructure,
+    emptyIndex: root === 'sitemapindex' && sitemapIndexEntries === 0 };
 }
 
 type PathMatcher = (path: string) => boolean;
@@ -143,8 +149,6 @@ function eligible(url: URL, origin: URL) {
 async function bodyBytes(response: Response) {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('empty sitemap response');
-  const contentEncoding = response.headers.get('content-encoding');
-  const bodyLimit = contentEncoding && contentEncoding.toLowerCase() !== 'identity' ? MAX_XML_BYTES : MAX_RESPONSE_BYTES;
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -152,20 +156,74 @@ async function bodyBytes(response: Response) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > bodyLimit) throw new Error(bodyLimit === MAX_XML_BYTES ? 'sitemap XML exceeds 16 MiB' : 'sitemap response exceeds 8 MiB');
+      if (size > MAX_RESPONSE_BYTES) throw new Error('sitemap response exceeds 8 MiB');
       chunks.push(value);
     }
   } finally {
     try { await reader.cancel(); } finally { reader.releaseLock(); }
   }
   let bytes = Buffer.concat(chunks);
-  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    if (bytes.byteLength > MAX_RESPONSE_BYTES) throw new Error('sitemap response exceeds 8 MiB');
-    try { bytes = gunzipSync(bytes, { maxOutputLength: MAX_XML_BYTES }); }
-    catch { throw new Error('invalid or oversized gzip sitemap'); }
+  const encodings = (response.headers.get('content-encoding') ?? '').split(',')
+    .map(encoding => encoding.trim().toLowerCase()).filter(encoding => encoding && encoding !== 'identity');
+  if (encodings.length) {
+    const normalized: ('gzip' | 'deflate' | 'br')[] = [];
+    for (const encoding of encodings) {
+      if (encoding === 'gzip' || encoding === 'x-gzip') normalized.push('gzip');
+      else if (encoding === 'deflate' || encoding === 'br') normalized.push(encoding);
+      else throw new Error('unsupported sitemap content-encoding');
+    }
+    for (const encoding of normalized.reverse()) bytes = await decodeCompressed(bytes, encoding);
+  } else if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    bytes = await decodeCompressed(bytes, 'gzip');
   }
   if (bytes.byteLength > MAX_XML_BYTES) throw new Error('sitemap XML exceeds 16 MiB');
   return bytes;
+}
+
+async function decodeCompressed(bytes: Buffer, encoding: 'gzip' | 'deflate' | 'br') {
+  const decoder = encoding === 'gzip' ? createGunzip() : encoding === 'deflate' ? createInflate() : createBrotliDecompress();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of Readable.from([bytes]).pipe(decoder)) {
+      const decoded = Buffer.from(chunk as Uint8Array);
+      size += decoded.byteLength;
+      if (size > MAX_XML_BYTES) throw new Error('sitemap XML exceeds 16 MiB');
+      chunks.push(decoded);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === 'sitemap XML exceeds 16 MiB') throw error;
+    throw new Error('invalid or oversized compressed sitemap');
+  }
+  return Buffer.concat(chunks);
+}
+
+function rawGet(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const url = input instanceof URL ? input : new URL(typeof input === 'string' ? input : input.url);
+  return new Promise((resolve, reject) => {
+    const onResponse = (incoming: http.IncomingMessage) => {
+      try {
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(incoming.headers)) {
+          if (value === undefined) continue;
+          for (const item of Array.isArray(value) ? value : [value]) headers.append(name, item);
+        }
+        const status = incoming.statusCode ?? 502;
+        if (status < 200) throw new Error('unsupported informational response');
+        const hasNoBody = [204,205,304].includes(status);
+        const body = hasNoBody ? null : Readable.toWeb(incoming) as unknown as BodyInit;
+        if (hasNoBody) incoming.resume();
+        resolve(new Response(body, {status, statusText: incoming.statusMessage, headers}));
+      } catch (error) {
+        incoming.destroy();
+        reject(error);
+      }
+    };
+    const options = {method: 'GET', agent: false, headers: {'accept': '*/*', 'accept-encoding': 'gzip, deflate, br'}, signal: init?.signal ?? undefined};
+    const request = url.protocol === 'https:' ? https.request(url, options, onResponse) : http.request(url, options, onResponse);
+    request.once('error', reject);
+    request.end();
+  });
 }
 
 async function getSameOrigin(url: URL, origin: URL, deadline: number, timeout: number, get: typeof fetch) {
@@ -199,7 +257,7 @@ function sitemapUrl(raw: string, base: URL, origin: URL) {
 
 export async function discoverSitemap(origin: URL, options: SitemapOptions,
   inspect: (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
-    anchorFindings: Map<string, Finding>, onAnchorFailure: () => void) => Promise<Finding>, get: typeof fetch = fetch): Promise<SitemapResult> {
+    anchorFindings: Map<string, Finding>, onAnchorFailure: () => void) => Promise<Finding>, get: typeof fetch = rawGet): Promise<SitemapResult> {
   const started = Date.now();
   const deadline = started + options.discoveryTimeout;
   if (options.includePaths.length + options.excludePaths.length > MAX_PATH_FILTERS)
@@ -287,6 +345,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     if (doc.truncated) { coverage = 'partial'; warn(`sitemap ${item.url.pathname} entry or URL length limit reached`); }
     if (doc.invalidLocations) { coverage = 'partial'; warn('one or more sitemap locations contain child elements'); }
     if (doc.malformedStructure) { coverage = 'partial'; warn('sitemap contains malformed same-namespace entry structure'); }
+    if (doc.emptyIndex) { coverage = 'partial'; warn(`sitemap ${item.url.pathname} contains an empty sitemap index`); }
     for (const raw of doc.locations) {
       let url: URL;
       try { url = sitemapUrl(raw, finalSitemapUrl, origin); }

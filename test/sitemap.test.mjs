@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {gzipSync} from 'node:zlib';
+import {once} from 'node:events';
+import {createServer} from 'node:http';
+import {randomBytes} from 'node:crypto';
+import {brotliCompressSync,deflateSync,gzipSync} from 'node:zlib';
 import {discoverSitemap} from '../src/sitemap.ts';
 
 const origin = new URL('https://docs.example');
@@ -148,6 +151,40 @@ test('resolves relative sitemap directives and page locations from final redirec
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/generated/weekly/pages/a','/generated/b']);
   assert.equal(found.coverage,'complete');
   assert.deepEqual(calls,['/robots.txt','/meta/robots.txt','/maps/sitemap.xml','/generated/weekly/sitemap.xml']);
+});
+
+test('marks an empty sitemap index partial when another source supplies pages', async () => {
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /empty.xml\nSitemap: /pages.xml');
+    if(url.pathname==='/empty.xml') return response('<sitemapindex/>');
+    if(url.pathname==='/pages.xml') return response('<urlset><url><loc>https://docs.example/known</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/known']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/empty sitemap index/);
+});
+
+test('an empty sitemap index alone retains the no-eligible-pages error', async () => {
+  await assert.rejects(discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /empty.xml');
+    return response('<sitemapindex/>');
+  }),/Sitemap discovery found no eligible pages.*empty sitemap index/);
+});
+
+test('foreign extension children do not count as sitemap-index entries', async () => {
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /extension-only.xml\nSitemap: /pages.xml');
+    if(url.pathname==='/extension-only.xml') return response('<sitemapindex xmlns:ext="urn:example"><ext:metadata/></sitemapindex>');
+    if(url.pathname==='/pages.xml') return response('<urlset><url><loc>https://docs.example/known</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.equal(found.pages,1);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/empty sitemap index/);
 });
 
 test('deduplicates robots and index sitemap references before applying the document cap', async () => {
@@ -425,15 +462,51 @@ test('fails closed for missing and oversized sitemap responses', async () => {
   }),/exceeds 8 MiB/);
 });
 
-test('allows HTTP-compressed sitemaps up to the decoded XML limit', async () => {
+test('decodes real HTTP compression while enforcing the decoded XML limit', async () => {
   const xml='<urlset><url><loc>https://docs.example/decoded</loc></url><!--'+
     'x'.repeat(9*1024*1024)+'--></urlset>';
-  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+  for (const [encoding,compress] of [['gzip',gzipSync],['deflate',deflateSync],['br',brotliCompressSync]]) {
+    const compressed=compress(Buffer.from(xml));
+    assert.ok(compressed.byteLength<8*1024*1024);
+    const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+      const url=new URL(input);
+      return url.pathname==='/robots.txt'?response('',404):response(compressed,200,{'content-encoding':encoding});
+    });
+    assert.deepEqual(found.citations.map(c=>c.url.pathname),['/decoded']);
+    assert.equal(found.coverage,'complete');
+  }
+});
+
+test('rejects decoded XML above 16 MiB after valid compression', async () => {
+  const compressed=gzipSync('<urlset><!--'+'x'.repeat(17*1024*1024)+'--></urlset>');
+  assert.ok(compressed.byteLength<8*1024*1024);
+  await assert.rejects(discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input);
-    return url.pathname==='/robots.txt'?response('',404):response(xml,200,{'content-encoding':'gzip'});
+    return url.pathname==='/robots.txt'?response('',404):response(compressed,200,{'content-encoding':'gzip'});
+  }),/sitemap XML exceeds 16 MiB/);
+});
+
+test('enforces the raw HTTP-compressed limit without Content-Length', async () => {
+  const text='<urlset><url><child>'+randomBytes(9*1024*1024).toString('base64')+'</child></url></urlset>';
+  const compressed=gzipSync(text);
+  assert.ok(Buffer.byteLength(text)<16*1024*1024);
+  assert.ok(compressed.byteLength>8*1024*1024);
+  const server=createServer((req,res)=>{
+    if(req.url==='/robots.txt') return res.writeHead(404).end();
+    if(req.url==='/sitemap.xml') {
+      res.writeHead(200,{'content-type':'application/xml','content-encoding':'gzip','transfer-encoding':'chunked'});
+      return res.end(compressed);
+    }
+    res.writeHead(404).end();
   });
-  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/decoded']);
-  assert.equal(found.coverage,'complete');
+  server.listen(0,'127.0.0.1'); await once(server,'listening');
+  const localOrigin=new URL('http://127.0.0.1:'+server.address().port);
+  try {
+    await assert.rejects(discoverSitemap(localOrigin,defaults,async()=>({state:'ok',detail:'HTTP 200'})),
+      /sitemap \/sitemap\.xml could not be read: sitemap response exceeds 8 MiB/);
+  } finally {
+    server.close(); await once(server,'close');
+  }
 });
 
 test('cancels robots and sitemap requests at the request timeout', async () => {
