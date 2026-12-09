@@ -49,8 +49,9 @@ async function readHtml(res: Response) {
       if (size > 2 * 1024 * 1024) throw new Error('HTML exceeds 2 MiB');
       chunks.push(value);
     }
-    const charset = new MIMEType(res.headers.get('content-type')!).params.get('charset') ?? 'utf-8';
-    return new TextDecoder(charset).decode(Buffer.concat(chunks));
+    const bytes = Buffer.concat(chunks);
+    const charset = new MIMEType(res.headers.get('content-type')!).params.get('charset') ?? detectCharset(bytes);
+    return new TextDecoder(charset).decode(bytes);
   } finally {
     await reader.cancel();
   }
@@ -60,8 +61,17 @@ function unknown(error: unknown): Finding {
   return { state: 'unknown', detail: error instanceof Error ? error.message : 'request failed' };
 }
 
+function detectCharset(bytes: Buffer) {
+  if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) return 'utf-8';
+  if (bytes[0] === 0xFF && bytes[1] === 0xFE) return 'utf-16le';
+  if (bytes[0] === 0xFE && bytes[1] === 0xFF) return 'utf-16be';
+  const head = bytes.subarray(0, 1024).toString('latin1');
+  const meta = /<meta[^>]+charset\s*=\s*["']?\s*([^"'\s/>;]+)/i.exec(head);
+  return meta?.[1] ?? 'utf-8';
+}
+
 function encodableAnchorId(id: string) {
-  if (id.length > MAX_ANCHOR_ID_LENGTH) return false;
+  if (id.length > MAX_ANCHOR_ID_LENGTH || id.includes('\uFFFD')) return false;
   try { encodeURIComponent(id); return true; } catch { return false; }
 }
 

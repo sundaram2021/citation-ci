@@ -788,3 +788,19 @@ test('clears fragments on sitemap redirect destinations', async () => {
   assert.equal(found.coverage,'complete');
   assert.deepEqual(calls,['/robots.txt','/alias.xml','/target.xml']);
 });
+
+test('retries children of a parsed root sitemap that were skipped by depth', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,{...defaults,maxDepth:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
+    if(url.pathname==='/index.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/sitemap.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/sitemap.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/child.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/child.xml') return response('<urlset><url><loc>https://docs.example/deep</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/deep']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/nesting depth limit/);
+  assert.deepEqual(calls.filter(path=>path==='/sitemap.xml'),['/sitemap.xml']);
+});

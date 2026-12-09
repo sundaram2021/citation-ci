@@ -307,6 +307,8 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   const seenSitemaps = new Set<string>();
   const queuedSitemaps = new Set<string>();
   const parsedSitemaps = new Set<string>();
+  const depthSkipped: URL[] = [];
+  let retriedDepthSkipped = false;
   const pages = new Map<string, URL>();
   let sitemapDocuments = 0;
   let totalPageUrlLength = 0;
@@ -366,7 +368,11 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       const item = sitemapQueue.shift()!;
       queuedSitemaps.delete(item.url.href);
       if (seenSitemaps.has(item.url.href) || parsedSitemaps.has(item.url.href)) continue;
-      if (item.depth > options.maxDepth) { coverage = 'partial'; warn('sitemap nesting depth limit reached'); continue; }
+      if (item.depth > options.maxDepth) {
+        coverage = 'partial'; warn('sitemap nesting depth limit reached');
+        depthSkipped.push(item.url);
+        continue;
+      }
       if (parsedSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break sitemapTraversal; }
       seenSitemaps.add(item.url.href);
       let response: Response | undefined;
@@ -422,7 +428,19 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       }
     }
     // Declared sitemaps can be stale, empty, or filtered down to nothing, so a working /sitemap.xml gets one bounded attempt.
-    if (pages.size || !queueFallback()) break;
+    if (pages.size) break;
+    // A parsed root sitemap whose children exceeded the depth limit is retried once from the root.
+    if (!retriedDepthSkipped && parsedSitemaps.has(fallbackUrl.href) && depthSkipped.length) {
+      retriedDepthSkipped = true;
+      for (const url of depthSkipped.splice(0)) {
+        if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href) || parsedSitemaps.has(url.href)) continue;
+        if (queuedSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break; }
+        sitemapQueue.push({ url, depth: 0 });
+        queuedSitemaps.add(url.href);
+      }
+      continue;
+    }
+    if (!queueFallback()) break;
     coverage = 'partial';
     warn('declared sitemaps yielded no eligible pages; checked /sitemap.xml instead');
   }
