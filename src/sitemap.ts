@@ -407,10 +407,10 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         }
       }
     }
-    // Declared sitemaps can be stale or unreachable, so a working /sitemap.xml still gets one bounded attempt.
-    if (sitemapDocuments || !queueFallback()) break;
+    // Declared sitemaps can be stale, empty, or filtered down to nothing, so a working /sitemap.xml gets one bounded attempt.
+    if (pages.size || !queueFallback()) break;
     coverage = 'partial';
-    warn('declared sitemaps were unusable; checked /sitemap.xml instead');
+    warn('declared sitemaps yielded no eligible pages; checked /sitemap.xml instead');
   }
   if (!sitemapDocuments) throw new Error('No usable same-origin sitemap was found' + (reportedWarnings().length ? ': ' + reportedWarnings().join('; ') : ''));
   if (!pages.size) throw new Error('Sitemap discovery found no eligible pages' + (reportedWarnings().length ? ': ' + reportedWarnings().join('; ') : ''));

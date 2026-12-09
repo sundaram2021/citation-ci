@@ -653,7 +653,7 @@ test('falls back to /sitemap.xml when every declared sitemap is stale', async ()
   });
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
   assert.equal(found.coverage,'partial');
-  assert.match(found.warnings.join(' '),/declared sitemaps were unusable; checked \/sitemap\.xml instead/);
+  assert.match(found.warnings.join(' '),/declared sitemaps yielded no eligible pages; checked \/sitemap\.xml instead/);
   assert.deepEqual(calls,['/robots.txt','/stale.xml','/sitemap.xml']);
 });
 
@@ -679,4 +679,19 @@ test('bounds each sitemap diagnostic before retaining it', async () => {
   assert.equal(found.coverage,'partial');
   assert.ok(found.warnings.every(warning=>warning.length<=512),found.warnings.map(w=>w.length).join(','));
   assert.match(found.warnings.join(' '),/checked \/sitemap\.xml instead/);
+});
+
+test('falls back to /sitemap.xml when a declared index lists no pages', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /empty-index.xml');
+    if(url.pathname==='/empty-index.xml') return response('<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"/>');
+    if(url.pathname==='/sitemap.xml') return response('<urlset><url><loc>https://docs.example/fallback</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/yielded no eligible pages; checked \/sitemap\.xml instead/);
+  assert.deepEqual(calls,['/robots.txt','/empty-index.xml','/sitemap.xml']);
 });
