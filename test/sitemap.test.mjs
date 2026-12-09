@@ -701,7 +701,26 @@ test('parses a redirected sitemap destination only once', async () => {
   const index='<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>https://docs.example/alias.xml</loc></sitemap>'+
     '<sitemap><loc>https://docs.example/target.xml</loc></sitemap></sitemapindex>';
   const target='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://docs.example/page</loc></url></urlset>';
-  const found=await discoverSitemap(origin,{...defaults,maxDocuments:4},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+  const found=await discoverSitemap(origin,{...defaults,maxDocuments:3},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
+    if(url.pathname==='/index.xml') return response(index);
+    if(url.pathname==='/alias.xml') return response('',301,{location:'/target.xml'});
+    if(url.pathname==='/target.xml') return response(target);
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/page']);
+  assert.equal(found.sitemapDocuments,2);
+  assert.equal(calls.filter(path=>path==='/target.xml').length,1);
+  assert.equal(found.coverage,'complete');
+});
+
+test('skips a redirect to an already parsed sitemap before requesting it again', async () => {
+  const calls=[];
+  const index='<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>https://docs.example/target.xml</loc></sitemap>'+
+    '<sitemap><loc>https://docs.example/alias.xml</loc></sitemap></sitemapindex>';
+  const target='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://docs.example/page</loc></url></urlset>';
+  const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input); calls.push(url.pathname);
     if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
     if(url.pathname==='/index.xml') return response(index);
