@@ -80,11 +80,11 @@ async function main() {
     autoDiscovery = await discoverSitemap(production, {
       maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
       includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? []
-    }, async (url, anchorSink, signal, onAnchorLimit, anchorFindings, onAnchorFailure) => {
+    }, async (url, anchorSink, signal, onAnchorLimit, anchorFindings, onAnchorFailure, onInvalidAnchor) => {
       const [finding] = await inspectDocument([url], production, {
         ...policy, anchorSink: anchors === 'none' ? undefined : anchorSink,
         anchorFindingSink: anchors === 'none' ? undefined : anchorFindings,
-        onAnchorLimit, onAnchorFailure, anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal
+        onAnchorLimit, onAnchorFailure, onInvalidAnchor, anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal
       });
       return finding;
     });

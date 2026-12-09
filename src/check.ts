@@ -6,6 +6,8 @@ export type Finding = { state: 'ok' | 'broken' | 'unknown'; detail: string };
 export type Source = { repo: string; commit: string; path: string; line: number; permalink: string };
 export type Citation = { url: URL; count: number; engines: Set<string>; sources?: Source[] };
 
+export const MAX_ANCHOR_ID_LENGTH = 2048;
+
 export function site(value: string): URL {
   const url = new URL(value);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
@@ -58,6 +60,11 @@ function unknown(error: unknown): Finding {
   return { state: 'unknown', detail: error instanceof Error ? error.message : 'request failed' };
 }
 
+function encodableAnchorId(id: string) {
+  if (id.length > MAX_ANCHOR_ID_LENGTH) return false;
+  try { encodeURIComponent(id); return true; } catch { return false; }
+}
+
 export type CheckPolicy = {
   parentMoves?: ReadonlyMap<string, string>;
   errorPageMarker?: string;
@@ -67,6 +74,7 @@ export type CheckPolicy = {
   anchorFindingSink?: Map<string, Finding>;
   onAnchorLimit?: () => void;
   onAnchorFailure?: () => void;
+  onInvalidAnchor?: () => void;
   maxAnchors?: number;
   verifyTopAnchor?: boolean;
   signal?: AbortSignal;
@@ -139,6 +147,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
               for (const id of discovered) {
                 if (overrideHash !== undefined && id !== explicitLandingAnchor) continue;
                 if (policy.anchorSink.has(id)) continue;
+                if (!encodableAnchorId(id)) { policy.onInvalidAnchor?.(); continue; }
                 if (policy.anchorSink.size >= (policy.maxAnchors ?? 200)) {
                   policy.onAnchorLimit?.();
                   break;

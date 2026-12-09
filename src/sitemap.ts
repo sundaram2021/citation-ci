@@ -36,7 +36,6 @@ const MAX_LOCATIONS_PER_SITEMAP = 10000;
 const MAX_ROBOTS_LINES = 10000;
 const MAX_LOCATION_LENGTH = 8192;
 const MAX_TOTAL_PAGE_URL_LENGTH = 8 * 1024 * 1024;
-const MAX_ANCHOR_LENGTH = 2048;
 const MAX_TOTAL_ANCHOR_URL_LENGTH = 8 * 1024 * 1024;
 const MAX_PATH_FILTERS = 50;
 const MAX_PATH_FILTER_LENGTH = 256;
@@ -278,7 +277,8 @@ function sitemapUrl(raw: string, base: URL, origin: URL) {
 
 export async function discoverSitemap(origin: URL, options: SitemapOptions,
   inspect: (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
-    anchorFindings: Map<string, Finding>, onAnchorFailure: () => void) => Promise<Finding>, get: typeof fetch = rawGet): Promise<SitemapResult> {
+    anchorFindings: Map<string, Finding>, onAnchorFailure: () => void, onInvalidAnchor: () => void) => Promise<Finding>,
+  get: typeof fetch = rawGet): Promise<SitemapResult> {
   const started = Date.now();
   const deadline = started + options.discoveryTimeout;
   if (options.includePaths.length + options.excludePaths.length > MAX_PATH_FILTERS)
@@ -298,6 +298,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   const sitemapQueue: { url: URL; depth: number }[] = [];
   const seenSitemaps = new Set<string>();
   const queuedSitemaps = new Set<string>();
+  const parsedSitemaps = new Set<string>();
   const pages = new Map<string, URL>();
   let sitemapDocuments = 0;
   let totalPageUrlLength = 0;
@@ -317,7 +318,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         if (!directive) continue;
         try {
           const url = sitemapUrl(directive, finalRobotsUrl, origin);
-          if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href)) continue;
+          if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href) || parsedSitemaps.has(url.href)) continue;
           if (seenSitemaps.size + queuedSitemaps.size >= options.maxDocuments) {
             coverage = 'partial'; warn('sitemap document limit reached'); break;
           }
@@ -338,7 +339,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   const fallbackUrl = new URL('/sitemap.xml', origin);
   let fallbackTried = false;
   const queueFallback = () => {
-    if (fallbackTried || seenSitemaps.has(fallbackUrl.href) || queuedSitemaps.has(fallbackUrl.href)) return false;
+    if (fallbackTried || seenSitemaps.has(fallbackUrl.href) || queuedSitemaps.has(fallbackUrl.href) || parsedSitemaps.has(fallbackUrl.href)) return false;
     if (Date.now() >= deadline) return false;
     if (seenSitemaps.size + queuedSitemaps.size >= options.maxDocuments) {
       coverage = 'partial'; warn('sitemap document limit reached'); return false;
@@ -355,7 +356,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       if (Date.now() >= deadline) { coverage = 'partial'; warn('discovery deadline reached'); break sitemapTraversal; }
       const item = sitemapQueue.shift()!;
       queuedSitemaps.delete(item.url.href);
-      if (seenSitemaps.has(item.url.href)) continue;
+      if (seenSitemaps.has(item.url.href) || parsedSitemaps.has(item.url.href)) continue;
       if (seenSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break; }
       seenSitemaps.add(item.url.href);
       if (item.depth > options.maxDepth) { coverage = 'partial'; warn('sitemap nesting depth limit reached'); continue; }
@@ -374,6 +375,8 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         await response?.body?.cancel().catch(() => {});
         continue;
       }
+      if (parsedSitemaps.has(finalSitemapUrl.href)) { await response?.body?.cancel(); continue; }
+      parsedSitemaps.add(finalSitemapUrl.href);
       sitemapDocuments++;
       await response?.body?.cancel();
       if (doc.truncated) { coverage = 'partial'; warn(`sitemap ${item.url.pathname} entry or URL length limit reached`); }
@@ -385,7 +388,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         try { url = sitemapUrl(raw, finalSitemapUrl, origin); }
         catch (error) { coverage = 'partial'; warn(error instanceof Error ? error.message : 'invalid sitemap entry'); continue; }
         if (doc.kind === 'sitemapindex') {
-          if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href)) continue;
+          if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href) || parsedSitemaps.has(url.href)) continue;
           if (queuedSitemaps.size + seenSitemaps.size >= options.maxDocuments) {
             coverage = 'partial'; warn('sitemap document limit reached'); break;
           }
@@ -432,18 +435,19 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       const anchorFindings = new Map<string, Finding>();
       let anchorLimitReached = false;
       let anchorScanFailed = false;
+      let invalidAnchor = false;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return { url, found, anchorFindings, result: undefined, anchorLimitReached, anchorScanFailed };
+      if (remaining <= 0) return { url, found, anchorFindings, result: undefined, anchorLimitReached, anchorScanFailed, invalidAnchor };
       const result = await inspect(url, found, AbortSignal.timeout(Math.min(options.requestTimeout, remaining)),
-        () => { anchorLimitReached = true; }, anchorFindings, () => { anchorScanFailed = true; });
-      return { url, found, anchorFindings, result, anchorLimitReached, anchorScanFailed };
+        () => { anchorLimitReached = true; }, anchorFindings, () => { anchorScanFailed = true; }, () => { invalidAnchor = true; });
+      return { url, found, anchorFindings, result, anchorLimitReached, anchorScanFailed, invalidAnchor };
     }));
     if (Date.now() >= deadline) {
       coverage = 'partial';
       if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');
       deadlineWarningReported = true;
     }
-    for (const { url, found, anchorFindings, result, anchorLimitReached, anchorScanFailed } of inspected) {
+    for (const { url, found, anchorFindings, result, anchorLimitReached, anchorScanFailed, invalidAnchor } of inspected) {
       if (anchorScanFailed) {
         coverage = 'partial';
         if (!inspectionWarningReported) warn('one or more production pages could not be inspected for automatic anchor discovery');
@@ -465,22 +469,13 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         coverage = 'partial';
         warn('per-page automatic anchor limit reached');
       }
+      if (invalidAnchor) {
+        coverage = 'partial';
+        if (!anchorLengthWarningReported) warn('an automatic anchor ID was too long or could not be encoded');
+        anchorLengthWarningReported = true;
+      }
       const selected = new Set<string>();
       for (const id of found) {
-        if (id.length > MAX_ANCHOR_LENGTH) {
-          coverage = 'partial';
-          if (!anchorLengthWarningReported) warn('automatic anchor length limit reached');
-          anchorLengthWarningReported = true;
-          continue;
-        }
-        let encodedLength: number;
-        try { encodedLength = encodeURIComponent(id).length; }
-        catch {
-          coverage = 'partial';
-          if (!anchorLengthWarningReported) warn('unsupported automatic anchor ID omitted');
-          anchorLengthWarningReported = true;
-          continue;
-        }
         if (!remainingAnchors) {
           coverage = 'partial';
           if (!anchorLimitReported) warn('total automatic anchor limit reached');

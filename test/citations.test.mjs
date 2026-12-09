@@ -106,6 +106,18 @@ test('heading discovery excludes legacy named anchors reserved for all mode', as
   assert.equal(explicit[0].state,'ok');
 });
 
+test('oversized anchor IDs are skipped before consuming the per-page cap', async t => {
+  const oversized='x'.repeat(3000);
+  t.mock.method(globalThis,'fetch',async()=>new Response(
+    `<h2 id="${oversized}">A</h2><h2 id="valid">B</h2>`,{headers:{'content-type':'text/html'}}));
+  const sink=new Set(); let invalid=0; let limit=0;
+  await inspectDocument([new URL('/guide',origin)],origin,{anchorSink:sink,anchorMode:'headings',maxAnchors:1,
+    onInvalidAnchor:()=>invalid++,onAnchorLimit:()=>limit++});
+  assert.deepEqual([...sink],['valid']);
+  assert.equal(invalid,1);
+  assert.equal(limit,0);
+});
+
 test('anchors use the HTTP charset; an unsupported charset is inconclusive', async t => {
   let charset = 'windows-1252';
   t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from('<h1 id="café">Guide</h1>', 'latin1'),

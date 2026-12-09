@@ -498,9 +498,9 @@ test('caps robots.txt line processing and reports partial coverage', async () =>
   assert.match(found.warnings.join(' '),/robots.txt line limit/);
 });
 
-test('marks omitted overlong automatic anchor IDs as partial coverage', async () => {
-  const found=await discoverSitemap(origin,defaults,async(_url,sink)=>{
-    sink.add('x'.repeat(2049));
+test('marks an invalid automatic anchor ID reported by inspection as partial coverage', async () => {
+  const found=await discoverSitemap(origin,defaults,async(_url,_sink,_signal,_onLimit,_findings,_onFailure,onInvalidAnchor)=>{
+    onInvalidAnchor();
     return {state:'ok',detail:'HTTP 200'};
   },async input=>{
     const url=new URL(input);
@@ -509,7 +509,7 @@ test('marks omitted overlong automatic anchor IDs as partial coverage', async ()
   assert.equal(found.pages,1);
   assert.equal(found.anchors,0);
   assert.equal(found.coverage,'partial');
-  assert.match(found.warnings.join(' '),/automatic anchor length limit/);
+  assert.match(found.warnings.join(' '),/too long or could not be encoded/);
 });
 
 test('deduplicates cyclic sitemap indexes and rejects DTDs and malformed XML', async () => {
@@ -694,4 +694,23 @@ test('falls back to /sitemap.xml when a declared index lists no pages', async ()
   assert.equal(found.coverage,'partial');
   assert.match(found.warnings.join(' '),/yielded no eligible pages; checked \/sitemap\.xml instead/);
   assert.deepEqual(calls,['/robots.txt','/empty-index.xml','/sitemap.xml']);
+});
+
+test('parses a redirected sitemap destination only once', async () => {
+  const calls=[];
+  const index='<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>https://docs.example/alias.xml</loc></sitemap>'+
+    '<sitemap><loc>https://docs.example/target.xml</loc></sitemap></sitemapindex>';
+  const target='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://docs.example/page</loc></url></urlset>';
+  const found=await discoverSitemap(origin,{...defaults,maxDocuments:4},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
+    if(url.pathname==='/index.xml') return response(index);
+    if(url.pathname==='/alias.xml') return response('',301,{location:'/target.xml'});
+    if(url.pathname==='/target.xml') return response(target);
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/page']);
+  assert.equal(found.sitemapDocuments,2);
+  assert.equal(calls.filter(path=>path==='/target.xml').length,1);
+  assert.equal(found.coverage,'complete');
 });
