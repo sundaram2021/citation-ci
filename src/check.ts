@@ -6,6 +6,8 @@ export type Finding = { state: 'ok' | 'broken' | 'unknown'; detail: string };
 export type Source = { repo: string; commit: string; path: string; line: number; permalink: string };
 export type Citation = { url: URL; count: number; engines: Set<string>; sources?: Source[] };
 
+export const MAX_ANCHOR_ID_LENGTH = 2048;
+
 export function site(value: string): URL {
   const url = new URL(value);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
@@ -15,17 +17,69 @@ export function site(value: string): URL {
   return url;
 }
 
-function anchorIds(html: string) {
+const localName = (name: string) => name.slice(name.lastIndexOf(':') + 1);
+
+const XML_ENTITIES: Record<string, string> = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'"};
+
+function decodeXmlEntities(value: string) {
+  return value.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (match, ref: string) => {
+    if (ref[0] !== '#') return XML_ENTITIES[ref] ?? match;
+    const code = ref[1] === 'x' || ref[1] === 'X' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+    if (!Number.isFinite(code) || code > 0x10FFFF) return match;
+    return String.fromCodePoint(code);
+  });
+}
+
+const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr']);
+
+// XML parsing keeps self-closing headings from absorbing sibling content in XHTML.
+function xmlAnchorIds(html: string, mode: 'headings' | 'all') {
   const ids = new Set<string>();
-  const stack: DefaultTreeAdapterTypes.Node[] = [parse(html)];
+  const open: string[] = [];
+  let headingDepth = 0;
+  for (const tag of htmlTags(html)) {
+    if (tag.closing) {
+      const index = open.lastIndexOf(localName(tag.name));
+      if (index < 0) continue;
+      while (open.length > index) {
+        const name = open.pop()!;
+        if (/^h[1-6]$/.test(name)) headingDepth--;
+      }
+      continue;
+    }
+    const local = localName(tag.name);
+    const heading = /^h[1-6]$/.test(local);
+    const id = tag.attrs.get('id');
+    if (id && (mode === 'all' || heading || headingDepth > 0)) ids.add(decodeXmlEntities(id));
+    if (mode === 'all' && local === 'a') {
+      const name = tag.attrs.get('name');
+      if (name) ids.add(decodeXmlEntities(name));
+    }
+    if (!tag.selfClosing && !VOID_ELEMENTS.has(local)) {
+      open.push(local);
+      if (heading) headingDepth++;
+    }
+  }
+  return ids;
+}
+
+function anchorIds(html: string, mode: 'headings' | 'all' = 'all', xml = false) {
+  if (xml) return xmlAnchorIds(html, mode);
+  const ids = new Set<string>();
+  const stack: { node: DefaultTreeAdapterTypes.Node; inHeading: boolean }[] = [{ node: parse(html), inHeading: false }];
   while (stack.length) {
-    const node = stack.pop()!;
+    const { node, inHeading } = stack.pop()!;
+    const heading = inHeading || ('tagName' in node && /^h[1-6]$/.test(node.tagName));
     if ('attrs' in node) {
       for (const attr of node.attrs) {
-        if (attr.name === 'id' || (node.tagName === 'a' && attr.name === 'name')) ids.add(attr.value);
+        const headingId = attr.name === 'id' && (mode === 'all' || heading);
+        const legacyNamedAnchor = mode === 'all' && node.tagName === 'a' && attr.name === 'name';
+        if (attr.value && (headingId || legacyNamedAnchor)) ids.add(attr.value);
       }
     }
-    if ('childNodes' in node) for (const child of node.childNodes) stack.push(child);
+    if ('childNodes' in node) for (let i = node.childNodes.length - 1; i >= 0; i--)
+      stack.push({ node: node.childNodes[i], inHeading: heading });
   }
   return ids;
 }
@@ -43,8 +97,11 @@ async function readHtml(res: Response) {
       if (size > 2 * 1024 * 1024) throw new Error('HTML exceeds 2 MiB');
       chunks.push(value);
     }
-    const charset = new MIMEType(res.headers.get('content-type')!).params.get('charset') ?? 'utf-8';
-    return new TextDecoder(charset).decode(Buffer.concat(chunks));
+    const bytes = Buffer.concat(chunks);
+    const contentType = res.headers.get('content-type') ?? '';
+    const charset = new MIMEType(contentType).params.get('charset') ??
+      detectCharset(bytes, /^application\/xhtml\+xml(?:\s*;|$)/i.test(contentType));
+    return new TextDecoder(charset).decode(bytes);
   } finally {
     await reader.cancel();
   }
@@ -54,10 +111,129 @@ function unknown(error: unknown): Finding {
   return { state: 'unknown', detail: error instanceof Error ? error.message : 'request failed' };
 }
 
+function detectCharset(bytes: Buffer, xhtml = false) {
+  if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) return 'utf-8';
+  if (bytes[0] === 0xFF && bytes[1] === 0xFE) return 'utf-16le';
+  if (bytes[0] === 0xFE && bytes[1] === 0xFF) return 'utf-16be';
+  const head = bytes.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?-->/g, '');
+  const xmlDeclared = xhtml ? /^\s*<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)["']/i.exec(head)?.[1] : undefined;
+  if (xmlDeclared) {
+    try {
+      const encoding = new TextDecoder(xmlDeclared).encoding;
+      return encoding === 'utf-16le' || encoding === 'utf-16be' ? 'utf-8' : encoding;
+    } catch { /* fall back to meta declarations */ }
+  }
+  for (const label of metaCharsets(head)) {
+    let encoding: string;
+    try { encoding = new TextDecoder(label).encoding; } catch { continue; }
+    // Browsers treat a meta-declared UTF-16 document as UTF-8; BOM and HTTP labels still decide.
+    return encoding === 'utf-16le' || encoding === 'utf-16be' ? 'utf-8' : encoding;
+  }
+  return 'utf-8';
+}
+
+function metaCharsets(head: string) {
+  const labels: string[] = [];
+  for (const { name, attrs } of htmlTags(head)) {
+    if (name !== 'meta') continue;
+    const declared = attrs.get('charset')?.trim();
+    if (declared) { labels.push(declared); continue; }
+    if (attrs.get('http-equiv')?.trim().toLowerCase() === 'content-type') {
+      const label = /charset\s*=\s*["']?\s*([^"'\s;]+)/i.exec(attrs.get('content') ?? '')?.[1];
+      if (label) labels.push(label);
+    }
+  }
+  return labels;
+}
+
+// Scans real start tags only: quoted attribute values and raw-text elements cannot yield meta declarations.
+type HtmlTag = { name: string; attrs: Map<string, string>; closing: boolean; selfClosing: boolean };
+
+function* htmlTags(html: string): Generator<HtmlTag> {
+  const lower = html.toLowerCase();
+  let i = html.indexOf('<');
+  while (i >= 0) {
+    if (html.startsWith('<![CDATA[', i)) {
+      const end = html.indexOf(']]>', i + 9);
+      i = html.indexOf('<', end < 0 ? html.length : end + 3);
+      continue;
+    }
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      i = html.indexOf('<', end < 0 ? html.length : end + 3);
+      continue;
+    }
+    if (html[i + 1] === '!' || html[i + 1] === '?') {
+      const end = html.indexOf('>', i);
+      i = html.indexOf('<', end < 0 ? html.length : end + 1);
+      continue;
+    }
+    const closing = html[i + 1] === '/';
+    const name = (closing ? /^<\/([a-zA-Z][^\s/>]*)/ : /^<([a-zA-Z][^\s/>]*)/).exec(html.slice(i, i + 64))?.[1]?.toLowerCase();
+    if (!name) { i = html.indexOf('<', i + 1); continue; }
+    if (closing) {
+      const end = html.indexOf('>', i);
+      yield { name, attrs: new Map(), closing: true, selfClosing: true };
+      i = html.indexOf('<', end < 0 ? html.length : end + 1);
+      continue;
+    }
+    const attrs = new Map<string, string>();
+    let j = i + 1 + name.length;
+    for (;;) {
+      while (j < html.length && /\s/.test(html[j])) j++;
+      if (j >= html.length) break;
+      if (html[j] === '>') { j++; break; }
+      if (html[j] === '/') { j++; continue; }
+      const attr = /^[^\s=/>]+/.exec(html.slice(j))?.[0];
+      if (!attr) { j++; continue; }
+      j += attr.length;
+      while (j < html.length && /\s/.test(html[j])) j++;
+      let value = '';
+      if (html[j] === '=') {
+        j++;
+        while (j < html.length && /\s/.test(html[j])) j++;
+        const quote = html[j];
+        if (quote === '"' || quote === "'") {
+          const end = html.indexOf(quote, j + 1);
+          value = html.slice(j + 1, end < 0 ? html.length : end);
+          j = end < 0 ? html.length : end + 1;
+        } else {
+          value = /^[^\s>]*/.exec(html.slice(j))![0];
+          j += value.length;
+        }
+      }
+      if (!attrs.has(attr.toLowerCase())) attrs.set(attr.toLowerCase(), value);
+    }
+    const selfClosing = /\/\s*>$/.test(html.slice(i, j));
+    if (!selfClosing && ['script', 'style', 'template', 'textarea', 'title'].includes(localName(name))) {
+      // Only a real end tag (followed by whitespace, '/', or '>') ends raw text; lookahead avoids
+      // resuming inside script strings, and the full name keeps prefixed elements closed.
+      const end = new RegExp('</' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?=[\\s/>])', 'i').exec(html.slice(j));
+      j = end ? j + end.index : html.length;
+    }
+    yield { name, attrs, closing: false, selfClosing };
+    i = html.indexOf('<', j);
+  }
+}
+
+function encodableAnchorId(id: string) {
+  if (id.length > MAX_ANCHOR_ID_LENGTH || id.includes('\uFFFD')) return false;
+  try { encodeURIComponent(id); return true; } catch { return false; }
+}
+
 export type CheckPolicy = {
   parentMoves?: ReadonlyMap<string, string>;
   errorPageMarker?: string;
   headers?: Record<string, string>;
+  anchorMode?: 'headings' | 'all';
+  anchorSink?: Set<string>;
+  anchorFindingSink?: Map<string, Finding>;
+  onAnchorLimit?: () => void;
+  onAnchorFailure?: () => void;
+  onInvalidAnchor?: () => void;
+  maxAnchors?: number;
+  verifyTopAnchor?: boolean;
+  signal?: AbortSignal;
 };
 
 // All citations in a group share the exact document URL, including its query.
@@ -69,7 +245,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
   let overrideHash: string | undefined;
   let explicitFragmentDocument: string | undefined;
   let homepageSectionTargeted = false;
-  const signal = AbortSignal.timeout(10000);
+  const signal = policy.signal ?? AbortSignal.timeout(10000);
   const visited = new Set<string>();
   const all = (state: Finding['state'], detail: string) => citations.map(() => ({ state, detail }));
   try {
@@ -102,24 +278,48 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
           return all('broken', 'redirects to homepage');
         const undeclaredParent = !acceptedParent && landedPath !== '' && citedPath.startsWith(landedPath + '/');
         const inheritedOnParent = undeclaredParent && explicitFragmentDocument !== current.pathname + current.search;
-        const html = /^text\/html(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '');
+        const html = /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '');
         let ids: Set<string> | undefined;
         let htmlError: Finding | undefined;
         const hashes = citations.map(url => overrideHash ?? url.hash);
-        const needsIds = hashes.some(hash => hash && hash.toLowerCase() !== '#top' && !hash.includes(':~:'));
-        if (html && (needsIds || policy.errorPageMarker)) {
+        const requiresAnchorCheck = (citation: URL) => policy.verifyTopAnchor && Boolean(citation.hash);
+        let explicitLandingAnchor: string | undefined;
+        if (overrideHash !== undefined) {
+          try { explicitLandingAnchor = decodeURIComponent(overrideHash.slice(1)); }
+          catch { explicitLandingAnchor = ''; }
+        }
+        const needsIds = citations.some((citation, index) => {
+          const hash = hashes[index];
+          return Boolean(hash && (requiresAnchorCheck(citation) || hash.toLowerCase() !== '#top') && !hash.includes(':~:'));
+        });
+        if (html && (needsIds || policy.errorPageMarker || policy.anchorSink)) {
           try {
             const body = await readHtml(res);
             if (policy.errorPageMarker && body.includes(policy.errorPageMarker))
               return all('broken', 'matched configured error page marker');
-            if (needsIds) ids = anchorIds(body);
+            const xml = /^application\/xhtml\+xml(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '');
+            if (needsIds) ids = anchorIds(body, 'all', xml);
+            if (policy.anchorSink) {
+              const discovered = anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings', xml);
+              for (const id of discovered) {
+                if (overrideHash !== undefined && id !== explicitLandingAnchor) continue;
+                if (policy.anchorSink.has(id)) continue;
+                if (!encodableAnchorId(id)) { policy.onInvalidAnchor?.(); continue; }
+                if (policy.anchorSink.size >= (policy.maxAnchors ?? 200)) {
+                  policy.onAnchorLimit?.();
+                  break;
+                }
+                policy.anchorSink.add(id);
+              }
+              if (policy.anchorFindingSink && overrideHash !== undefined && !ids) ids = anchorIds(body, 'all');
+            }
           } catch (error) {
             if (policy.errorPageMarker) throw error;
             htmlError = unknown(error);
+            if (policy.anchorSink) policy.onAnchorFailure?.();
           }
         }
-        return citations.map((citation, i): Finding => {
-          const hash = hashes[i];
+        const evaluate = (citation: URL, hash: string, knownAnchor = false): Finding => {
           if (!hash) {
             if (citation.hash) return {state: 'broken', detail: 'redirect discards cited anchor'};
             if (undeclaredParent)
@@ -128,14 +328,24 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
             if (!html || hash.includes(':~:')) return {state: 'unknown', detail: 'unsupported fragment type'};
             let id: string;
             try { id = decodeURIComponent(hash.slice(1)); } catch { return {state: 'unknown', detail: 'invalid encoded fragment'}; }
-            if (id.toLowerCase() !== 'top') {
+            if (id.toLowerCase() !== 'top' || requiresAnchorCheck(citation)) {
               if (htmlError) return htmlError;
-              if (!ids?.has(id)) return {state: 'broken', detail: 'missing HTML anchor'};
+              if (!knownAnchor && !ids?.has(id)) return {state: 'broken', detail: 'missing HTML anchor'};
             }
             if (inheritedOnParent) return {state: 'unknown', detail: 'parent page inherits cited anchor: ' + landedPath};
           }
           return {state: 'ok', detail: 'HTTP ' + res.status};
-        });
+        };
+        const findings = citations.map((citation, i) => evaluate(citation, hashes[i]));
+        if (policy.anchorFindingSink && policy.anchorSink) {
+          for (const id of policy.anchorSink) {
+            const target = new URL(source);
+            target.hash = encodeURIComponent(id);
+            const knownAnchor = overrideHash === undefined || explicitLandingAnchor === id;
+            policy.anchorFindingSink.set(id, evaluate(target, overrideHash ?? target.hash, knownAnchor));
+          }
+        }
+        return findings;
       } finally {
         if (!res.bodyUsed) await res.body?.cancel();
       }

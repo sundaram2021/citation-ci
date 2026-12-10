@@ -13,14 +13,15 @@
     "test": "node --test test/*.test.mjs",
     "demo": "node examples/demo.mjs",
     "typecheck": "tsc",
-    "build": "esbuild src/cli.ts --bundle --minify --platform=node --target=node24 --format=esm --outfile=dist/cli.mjs"
+    "build": "esbuild src/cli.ts --bundle --minify-whitespace --minify-identifiers --platform=node --target=node24 --format=esm --outfile=dist/cli.mjs"
   },
   "dependencies": {
     "csv-parse": "7.0.3",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-gfm-autolink-literal": "2.1.2",
     "micromark-extension-gfm-autolink-literal": "2.1.0",
-    "parse5": "7.3.0"
+    "parse5": "7.3.0",
+    "saxes": "6.0.0"
   },
   "devDependencies": {
     "@types/node": "24.10.1",

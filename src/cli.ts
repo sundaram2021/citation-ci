@@ -4,9 +4,17 @@ import { inspectDocument, site, verdict } from './check.ts';
 import { inventory } from './inventory.ts';
 import { discover } from './discover.ts';
 import { previewForCommit } from './vercel.ts';
-import type { Source } from './check.ts';
+import { discoverSitemap } from './sitemap.ts';
+import type { Finding, Source } from './check.ts';
 
-const usage = 'node src/cli.ts --production ORIGIN (--preview ORIGIN | --vercel-project ID --commit SHA) (--file citations.csv | --source-repo OWNER/REPO [--source-path PATH]) [--parent-moves JSON] [--error-page-marker TEXT] [--json]';
+const usage = 'node src/cli.ts --production ORIGIN (--preview ORIGIN | --vercel-project ID --commit SHA) (--file citations.csv | --source-repo OWNER/REPO [--source-path PATH] | --auto-discover) [--anchors none|headings|all] [--max-pages NUMBER] [--concurrency NUMBER] [--include-path GLOB] [--exclude-path GLOB] [--json]';
+
+function boundedInteger(value: string | undefined, fallback: number, name: string, min: number, max: number) {
+  if (value === undefined) return fallback;
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < min || number > max) throw new Error(`--${name} must be an integer from ${min} to ${max}`);
+  return number;
+}
 
 function parentMoves(raw: string | undefined): Map<string, string> {
   if (raw === undefined) return new Map();
@@ -32,11 +40,27 @@ async function main() {
     production: { type: 'string' }, preview: { type: 'string' }, file: { type: 'string' },
     'source-repo': {type:'string'}, 'source-path': {type:'string'}, 'vercel-project': {type:'string'}, commit: {type:'string'},
     'parent-moves': { type: 'string' }, 'error-page-marker': { type: 'string' },
+    'auto-discover': { type: 'boolean' }, anchors: { type: 'string' },
+    'include-path': { type: 'string', multiple: true }, 'exclude-path': { type: 'string', multiple: true },
+    'max-pages': { type: 'string' }, 'max-anchors-per-page': { type: 'string' }, 'max-depth': { type: 'string' }, 'concurrency': {type:'string'},
+    'request-timeout': { type: 'string' }, 'discovery-timeout': { type: 'string' },
     json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
   } });
   if (values.help) { console.log(usage); return 0; }
-  if (!values.production || !!values.file === !!values['source-repo'] || (!!values['source-path'] && !values['source-repo']) ||
+  const sourceCount = Number(Boolean(values.file)) + Number(Boolean(values['source-repo'])) + Number(Boolean(values['auto-discover']));
+  if (!values.production || sourceCount !== 1 || (!!values['source-path'] && !values['source-repo']) ||
       !!values.preview === !!values['vercel-project'] || !!values['vercel-project'] !== !!values.commit) throw new Error(usage);
+  const anchors = values.anchors ?? 'headings';
+  if (!['none', 'headings', 'all'].includes(anchors)) throw new Error('--anchors must be none, headings, or all');
+  if (!values['auto-discover'] && (values.anchors !== undefined || values['include-path'] || values['exclude-path'] ||
+      values['max-pages'] || values['max-anchors-per-page'] || values['max-depth'] || values.concurrency || values['request-timeout'] || values['discovery-timeout']))
+    throw new Error('Automatic discovery options require --auto-discover');
+  const maxPages = boundedInteger(values['max-pages'], 1000, 'max-pages', 1, 10000);
+  const maxAnchors = boundedInteger(values['max-anchors-per-page'], 200, 'max-anchors-per-page', 0, 2000);
+  const maxDepth = boundedInteger(values['max-depth'], 10, 'max-depth', 0, 20);
+  const concurrency = boundedInteger(values.concurrency, 4, 'concurrency', 1, 16);
+  const requestTimeout = boundedInteger(values['request-timeout'], 10000, 'request-timeout', 100, 120000);
+  const discoveryTimeout = boundedInteger(values['discovery-timeout'], 300000, 'discovery-timeout', 1000, 3600000);
   const policy = { parentMoves: parentMoves(values['parent-moves']), errorPageMarker: values['error-page-marker'] };
   const production = site(values.production);
   const preview = values.preview ? site(values.preview) : await previewForCommit(values['vercel-project']!, values.commit!, process.env.VERCEL_TOKEN, process.env.VERCEL_TEAM_ID);
@@ -44,11 +68,37 @@ async function main() {
   const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
   if (bypass && (preview.protocol !== 'https:' || !/^[!-~]+$/.test(bypass)))
     throw new Error('Vercel protection bypass requires an HTTPS preview and a valid header value');
-  const previewPolicy = bypass ? {...policy, headers: {'x-vercel-protection-bypass': bypass}} : policy;
-  const citations = values.file ? await inventory(production, values.file) : await discover(production,values['source-repo']!,values['source-path']);
+  const previewPolicy = {
+    ...policy,
+    ...(values['auto-discover'] ? { verifyTopAnchor: true } : {}),
+    ...(bypass ? { headers: {'x-vercel-protection-bypass': bypass} } : {})
+  };
+  let citations = values.file ? await inventory(production, values.file) : values['source-repo'] ?
+    await discover(production, values['source-repo'], values['source-path']) : [];
+  let autoDiscovery: Awaited<ReturnType<typeof discoverSitemap>> | undefined;
+  if (values['auto-discover']) {
+    try {
+      autoDiscovery = await discoverSitemap(production, {
+        maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
+        includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? []
+      }, async (url, anchorSink, signal, onAnchorLimit, anchorFindings, onAnchorFailure, onInvalidAnchor) => {
+        const [finding] = await inspectDocument([url], production, {
+          ...policy, anchorSink: anchors === 'none' ? undefined : anchorSink,
+          anchorFindingSink: anchors === 'none' ? undefined : anchorFindings,
+          onAnchorLimit, onAnchorFailure, onInvalidAnchor, anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal
+        });
+        return finding;
+      });
+    } catch (error) {
+      if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'discovery-complete=false\n');
+      throw error;
+    }
+    citations = autoDiscovery.citations;
+  }
   const rows: { path: string; count: number; engines: string[]; sources?: Source[]; verdict: ReturnType<typeof verdict>;
     production: string; preview: string }[] = [];
   const documents = new Map<string, number[]>();
+  let inspectedComparisonGroups = 0;
   for (const [index, citation] of citations.entries()) {
     const key = citation.url.href.split('#', 1)[0];
     const indexes = documents.get(key);
@@ -59,7 +109,23 @@ async function main() {
   async function worker() {
     for (const indexes of pending) {
       const urls = indexes.map(i => citations[i].url);
-      const [live, next] = await Promise.all([inspectDocument(urls, production, policy), inspectDocument(urls, preview, previewPolicy)]);
+      const missingProductionBaselines = Boolean(autoDiscovery && indexes.every(i =>
+        !autoDiscovery!.baseline.has(citations[i].url.href)));
+      let previewFindings: Promise<Finding[]>;
+      if (missingProductionBaselines) {
+        previewFindings = Promise.resolve(indexes.map(() => ({
+          state: 'unknown' as const,
+          detail: 'preview inspection skipped because production discovery baseline is missing'
+        })));
+      } else {
+        inspectedComparisonGroups++;
+        previewFindings = inspectDocument(urls, preview, previewPolicy);
+      }
+      const [live, next] = await Promise.all([
+        autoDiscovery ? Promise.resolve(indexes.map(i => autoDiscovery!.baseline.get(citations[i].url.href) ??
+          { state: 'unknown' as const, detail: 'missing production discovery baseline' })) : inspectDocument(urls, production, policy),
+        previewFindings
+      ]);
       for (const [position, index] of indexes.entries()) {
         const {url, count, engines} = citations[index];
         const path = url.pathname + (url.search ? '?[redacted]' : '') + url.hash;
@@ -68,41 +134,60 @@ async function main() {
       }
     }
   }
-  await Promise.all(Array.from({length: Math.min(4, documents.size)}, worker));
+  await Promise.all(Array.from({length: Math.min(concurrency, documents.size)}, worker));
   const rank = {regression:0, inconclusive:1, 'pre-existing':2, fixed:3, pass:4};
   rows.sort((a,b)=>rank[a.verdict]-rank[b.verdict] || b.count-a.count);
   const regressions = rows.filter(row => row.verdict === 'regression').length;
   const unknown = rows.filter(row => row.verdict === 'inconclusive').length;
-  const summary = rows.length + ' checked, ' + regressions + ' new regression' + (regressions === 1 ? '' : 's') + ', ' + unknown + ' inconclusive';
+  const summary = rows.length + ' checked, ' + regressions + ' new regression' + (regressions === 1 ? '' : 's') + ', ' + unknown + ' inconclusive' +
+    (autoDiscovery ? `; sitemap discovery: ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors (${autoDiscovery.coverage})` : '');
   const lines = rows.map(row => ('[' + row.verdict + ']' + '  ' + row.path + '  | live: ' + row.production +
     '  | preview: ' + row.preview + '  | citations: ' + row.count + ' ' + row.engines.join(', ') +
     (row.sources?.length ? ' | published in: '+row.sources[0].permalink : '')).trimEnd().replace(/[\u0000-\u001f\u007f]/g, ' '));
-  const report = 'Citation CI: ' + summary + '\n' + lines.join('\n');
-  console.log(values.json ? JSON.stringify({ summary, rows }, null, 2) : report);
+  const discoveryLines = autoDiscovery ? `\nDiscovery: sitemap, ${autoDiscovery.sitemapDocuments} sitemap documents, ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors, ${autoDiscovery.coverage} coverage` +
+    (autoDiscovery.warnings.length ? '\nWarnings: ' + autoDiscovery.warnings.join('; ') : '') : '';
+  const report = 'Citation CI: ' + summary + discoveryLines + '\n' + lines.join('\n');
+  const discoveryReport = autoDiscovery ? { method: 'sitemap', sitemapDocuments: autoDiscovery.sitemapDocuments,
+    pages: autoDiscovery.pages, anchors: autoDiscovery.anchors, coverage: autoDiscovery.coverage, warnings: autoDiscovery.warnings } : undefined;
+  if (autoDiscovery?.warnings.length) console.error('Discovery warnings: ' + autoDiscovery.warnings.join('; '));
+  console.log(values.json ? JSON.stringify({ summary, discovery: discoveryReport, rows }, null, 2) : report);
   if (process.env.GITHUB_STEP_SUMMARY) {
     const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const short = (s: string, limit: number) => escape(s.length > limit ? s.slice(0, limit - 1) + '…' : s);
     const findings = rows.filter(r => !['pass','fixed'].includes(r.verdict));
     const notice = 'Additional findings omitted. See the workflow log for the full list.\n';
-    let report = '## Citation CI\n\n' + summary + '\n\n';
+    const summaryLimit = 100000;
+    const warningText = autoDiscovery?.warnings.join('; ') ?? '';
+    const warningSummary = warningText.length > 500 ? warningText.slice(0, 500) + '… [truncated; full diagnostics in workflow log]' : warningText;
+    const summaryDiscoveryLines = autoDiscovery ? `\nDiscovery: sitemap, ${autoDiscovery.sitemapDocuments} sitemap documents, ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors, ${autoDiscovery.coverage} coverage` +
+      (warningText ? `\nWarnings (${autoDiscovery.warnings.length}):\n<pre><code>${escape(warningSummary)}</code></pre>` : '') : '';
+    let report = '## Citation CI\n\n' + summary + summaryDiscoveryLines.replaceAll('\n', '\n\n') + '\n\n';
+    if (report.length > summaryLimit - (findings.length ? 16384 : notice.length))
+      report = '## Citation CI\n\n' + short(summary, 512) + '\n\n';
     let shown = 0;
     for (const r of findings.slice(0, 100)) {
-      const sources = (r.sources ?? []).slice(0,3).map(s=>`<a href="${escape(s.permalink).replaceAll('"','&quot;')}">${escape(s.repo+'/'+s.path)}:${s.line}</a>`);
-      const entry = `<p><b>${r.verdict}</b> <code>${escape(r.path)}</code> — live: ${escape(r.production)}; preview: ${escape(r.preview)}` +
-        (sources.length ? '<br>Published in: '+sources.join(', ') : '') +
+      const source = r.sources?.[0];
+      const sourceLabel = source ? short(`${source.repo}/${source.path}:${source.line}`, 256) : '';
+      const sourceLink = source ? (source.permalink.length <= 512 ?
+        `<br>Published in: <a href="${escape(source.permalink).replaceAll('"','&quot;')}">${sourceLabel}</a>` : `<br>Published in: ${sourceLabel}`) : '';
+      const entry = `<p><b>${r.verdict}</b> <code>${short(r.path, 512)}</code> — live: ${short(r.production, 512)}; preview: ${short(r.preview, 512)}` +
+        sourceLink +
         (r.verdict === 'regression' && r.preview === 'missing HTML anchor' ? '<br>Restore the anchor or redirect to its replacement.' : '') + '</p>';
       const reserve = shown + 1 < findings.length ? notice.length : 0;
-      if (report.length + entry.length + 1 + reserve > 100000) break;
+      if (report.length + entry.length + 1 + reserve > summaryLimit) break;
       report += entry + '\n';
       shown++;
     }
-    if (shown < findings.length) report += notice;
+    if (shown < findings.length && report.length + notice.length <= summaryLimit) report += notice;
     await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
   }
   if (process.env.CITATION_COMMENT_FILE) {
     const findings = rows.filter(row => row.verdict === 'regression' || row.verdict === 'inconclusive');
     await writeFile(process.env.CITATION_COMMENT_FILE, JSON.stringify({summary, findings: findings.slice(0, 5)}));
   }
-  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'comparison-complete=true\n');
+  const discoveryComplete = !autoDiscovery || autoDiscovery.coverage === 'complete';
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,
+    `comparison-complete=${inspectedComparisonGroups > 0}\ndiscovery-complete=${discoveryComplete}\n`);
   if (process.env.GITHUB_ACTIONS && (regressions || unknown)) {
     const escapeCommand = (s: string) => s.replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A');
     console.error('::warning title=Published link check::'+summary+' — see the job summary for details.');
@@ -111,7 +196,7 @@ async function main() {
         (row.sources?.length ? ` — published in ${row.sources[0].permalink}` : '')));
     }
   }
-  return regressions ? 1 : unknown ? 2 : 0;
+  return regressions ? 1 : unknown || !discoveryComplete ? 2 : 0;
 }
 try { process.exitCode = await main(); }
 catch (error) {

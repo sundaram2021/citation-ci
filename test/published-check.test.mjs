@@ -48,7 +48,7 @@ test('a large job summary only includes complete findings and an omission notice
   t.after(() => rm(dir, {recursive:true, force:true}));
   const file = join(dir, 'links.txt'), summary = join(dir, 'summary');
   const production = 'https://docs.test', preview = 'https://preview.test';
-  const urls = Array.from({length:90}, (_, i) => production + '/guide#' + i + 'a'.repeat(1800));
+  const urls = Array.from({length:200}, (_, i) => production + '/guide#' + i + 'a'.repeat(1800));
   await writeFile(file, urls.join('\n'));
   const transport = "globalThis.fetch = async () => new Response('<p>Guide</p>', {headers:{'content-type':'text/html'}})";
   const run = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(transport),

@@ -90,6 +90,199 @@ test('multiple anchors reuse one document request and get independent verdicts',
   assert.deepEqual(rows.map(row => row.state), ['ok','ok','broken','unknown','unknown']);
 });
 
+test('heading discovery excludes legacy named anchors reserved for all mode', async t => {
+  const body='<h2><a name="legacy"></a>Heading</h2>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, {headers:{'content-type':'text/html'}}));
+  const citation=new URL('/guide',origin);
+  const headings=new Set();
+  await inspectDocument([citation],origin,{anchorSink:headings,anchorMode:'headings'});
+  assert.deepEqual([...headings],[]);
+
+  const all=new Set();
+  await inspectDocument([citation],origin,{anchorSink:all,anchorMode:'all'});
+  assert.deepEqual([...all],['legacy']);
+
+  const explicit=await inspectDocument([new URL('/guide#legacy',origin)],origin);
+  assert.equal(explicit[0].state,'ok');
+});
+
+test('commented-out or unsupported charset labels fall back to UTF-8', async t => {
+  for (const head of ['<!-- <meta charset="windows-1252"> -->','<meta charset="not-a-charset">']) {
+    const body=head+'<h2 id="café">Guide</h2>';
+    t.mock.method(globalThis,'fetch',async()=>new Response(Buffer.from(body),
+      {headers:{'content-type':'text/html'}}));
+    const sink=new Set();
+    await inspectDocument([new URL('/guide',origin)],origin,{anchorSink:sink,anchorMode:'headings'});
+    assert.deepEqual([...sink],['café']);
+    t.mock.restoreAll();
+  }
+});
+
+test('anchor discovery honors a meta charset when the header omits one', async t => {
+  const body='<meta charset="windows-1252"><h2 id="café">Guide</h2>';
+  t.mock.method(globalThis,'fetch',async()=>new Response(Buffer.from(body,'latin1'),
+    {headers:{'content-type':'text/html'}}));
+  const sink=new Set();
+  await inspectDocument([new URL('/guide',origin)],origin,{anchorSink:sink,anchorMode:'headings'});
+  assert.deepEqual([...sink],['café']);
+});
+
+test('meta charset prescan ignores lookalike attributes and honors http-equiv', async t => {
+  const heads = [
+    '<meta data-charset="utf-8"><meta charset="windows-1252">',
+    '<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">',
+    "<meta http-equiv='content-type' content='text/html;charset=windows-1252'>",
+  ];
+  for (const head of heads) {
+    const body = head + '<h2 id="café">Guide</h2>';
+    t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+      {headers: {'content-type': 'text/html'}}));
+    const sink = new Set();
+    await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+    assert.deepEqual([...sink], ['café'], head);
+    t.mock.restoreAll();
+  }
+});
+
+test('meta-declared UTF-16 labels are treated as UTF-8', async t => {
+  const body = '<meta charset="utf-16"><h2 id="café">Guide</h2>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'utf8'),
+    {headers: {'content-type': 'text/html'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+});
+
+test('self-closing scripts and namespaced headings keep XHTML anchors', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><head><script src="a.js"/></head>' +
+    '<body><xhtml:h2 id="ns">Title</xhtml:h2><h3 id="after">Next</h3></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['ns', 'after']);
+});
+
+test('prefixed XHTML scripts and script strings keep later headings', async t => {
+  const bodies = [
+    '<html xmlns="http://www.w3.org/1999/xhtml"><body><xhtml:script>var x = 1;</xhtml:script><h2 id="after">A</h2></body></html>',
+    `<script>var s = "</scriptx><meta charset='utf-8'>";</script><meta charset="windows-1252"><h2 id="café">A</h2>`,
+  ];
+  for (const body of bodies) {
+    t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+      {headers: {'content-type': 'application/xhtml+xml'}}));
+    const sink = new Set();
+    await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+    assert.deepEqual([...sink], body.includes('caf') ? ['café'] : ['after'], body);
+    t.mock.restoreAll();
+  }
+});
+
+test('XML declarations are ignored for text/html responses', async t => {
+  const body = '<?xml version="1.0" encoding="windows-1252"?><h2 id="café">A</h2>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'utf8'),
+    {headers: {'content-type': 'text/html'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+});
+
+test('CDATA sections do not contribute XHTML anchors', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><div><![CDATA[ a > b <h2 id="fake"> ]]></div>' +
+    '<h2 id="real">A</h2></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['real']);
+});
+
+test('XHTML pages honor an XML encoding declaration', async t => {
+  const body = '<?xml version="1.0" encoding="iso-8859-1"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="café">A</h2></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+  assert.equal((await inspect(new URL('/guide#caf%C3%A9', origin), origin)).state, 'ok');
+});
+
+test('XHTML character references decode to anchor IDs', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="caf&#233;">Café</h2>' +
+    '<h3 id="a&amp;b">A</h3></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café', 'a&b']);
+  assert.equal((await inspect(new URL('/guide#caf%C3%A9', origin), origin)).state, 'ok');
+});
+
+test('an unsupported charset declaration does not hide a later valid one', async t => {
+  const body = '<meta charset="not-a-charset"><meta charset="windows-1252"><h2 id="café">Guide</h2>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+    {headers: {'content-type': 'text/html'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+});
+
+test('self-closing XHTML headings do not absorb sibling IDs', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="title"/><p id="body">Text</p></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['title']);
+});
+
+test('anchors are discovered on XHTML pages', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="keys">Keys</h2></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['keys']);
+  assert.equal((await inspect(new URL('/guide#keys', origin), origin)).state, 'ok');
+});
+
+test('commented-out labels are ignored before a real declaration', async t => {
+  const heads = [
+    '<!-- <meta charset="not-a-charset"> --><meta charset="windows-1252">',
+    '<!-- <meta charset="utf-8"> --><meta http-equiv="Content-Type" content="text/html; charset=windows-1252">',
+  ];
+  for (const head of heads) {
+    const body = head + '<h2 id="café">Guide</h2>';
+    t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+      {headers: {'content-type': 'text/html'}}));
+    const sink = new Set();
+    await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+    assert.deepEqual([...sink], ['café'], head);
+    t.mock.restoreAll();
+  }
+});
+
+test('meta examples inside quoted attribute values do not set the encoding', async t => {
+  const body = `<div title='<meta charset="windows-1252">'></div><h2 id="café">Guide</h2>`;
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'utf8'),
+    {headers: {'content-type': 'text/html'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+});
+
+test('oversized anchor IDs are skipped before consuming the per-page cap', async t => {
+  const oversized='x'.repeat(3000);
+  t.mock.method(globalThis,'fetch',async()=>new Response(
+    `<h2 id="${oversized}">A</h2><h2 id="valid">B</h2>`,{headers:{'content-type':'text/html'}}));
+  const sink=new Set(); let invalid=0; let limit=0;
+  await inspectDocument([new URL('/guide',origin)],origin,{anchorSink:sink,anchorMode:'headings',maxAnchors:1,
+    onInvalidAnchor:()=>invalid++,onAnchorLimit:()=>limit++});
+  assert.deepEqual([...sink],['valid']);
+  assert.equal(invalid,1);
+  assert.equal(limit,0);
+});
+
 test('anchors use the HTTP charset; an unsupported charset is inconclusive', async t => {
   let charset = 'windows-1252';
   t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from('<h1 id="café">Guide</h1>', 'latin1'),
