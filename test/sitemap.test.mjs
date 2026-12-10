@@ -805,6 +805,38 @@ test('retries children of a parsed root sitemap that were skipped by depth', asy
   assert.deepEqual(calls.filter(path=>path==='/sitemap.xml'),['/sitemap.xml']);
 });
 
+test('retries grandchildren of a parsed root sitemap at depth relative to it', async () => {
+  const calls=[];
+  const found=await discoverSitemap(origin,{...defaults,maxDepth:2},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); calls.push(url.pathname);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
+    if(url.pathname==='/index.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/sitemap.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/sitemap.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/child.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/child.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/grandchild.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/grandchild.xml') return response('<urlset><url><loc>https://docs.example/deep</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/deep']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/nesting depth limit/);
+  assert.deepEqual(calls.filter(path=>path==='/sitemap.xml'),['/sitemap.xml']);
+});
+
+test('redirect aliases cannot crowd distinct sitemaps out of the queue', async () => {
+  const found=await discoverSitemap(origin,{...defaults,maxDocuments:3},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /alias1.xml\nSitemap: /alias2.xml\nSitemap: /real1.xml\nSitemap: /real2.xml\n');
+    if(url.pathname==='/alias1.xml'||url.pathname==='/alias2.xml') return response('',301,{location:'/target.xml'});
+    if(url.pathname==='/target.xml') return response('<urlset><url><loc>https://docs.example/page</loc></url></urlset>');
+    if(url.pathname==='/real1.xml') return response('<urlset><url><loc>https://docs.example/a</loc></url></urlset>');
+    if(url.pathname==='/real2.xml') return response('<urlset><url><loc>https://docs.example/b</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname).sort(),['/a','/b','/page']);
+  assert.equal(found.sitemapDocuments,3);
+  assert.equal(found.coverage,'complete');
+});
+
 test('does not retry sitemaps that are not descendants of the root sitemap', async () => {
   const calls=[];
   await assert.rejects(discoverSitemap(origin,{...defaults,maxDepth:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{

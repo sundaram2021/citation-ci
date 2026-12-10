@@ -127,6 +127,23 @@ test('anchor discovery honors a meta charset when the header omits one', async t
   assert.deepEqual([...sink],['café']);
 });
 
+test('meta charset prescan ignores lookalike attributes and honors http-equiv', async t => {
+  const heads = [
+    '<meta data-charset="utf-8"><meta charset="windows-1252">',
+    '<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">',
+    "<meta http-equiv='content-type' content='text/html;charset=windows-1252'>",
+  ];
+  for (const head of heads) {
+    const body = head + '<h2 id="café">Guide</h2>';
+    t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+      {headers: {'content-type': 'text/html'}}));
+    const sink = new Set();
+    await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+    assert.deepEqual([...sink], ['café'], head);
+    t.mock.restoreAll();
+  }
+});
+
 test('oversized anchor IDs are skipped before consuming the per-page cap', async t => {
   const oversized='x'.repeat(3000);
   t.mock.method(globalThis,'fetch',async()=>new Response(

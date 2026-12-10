@@ -66,9 +66,26 @@ function detectCharset(bytes: Buffer) {
   if (bytes[0] === 0xFF && bytes[1] === 0xFE) return 'utf-16le';
   if (bytes[0] === 0xFE && bytes[1] === 0xFF) return 'utf-16be';
   const head = bytes.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?-->/g, '');
-  const label = /<meta[^>]+charset\s*=\s*["']?\s*([^"'\s/>;]+)/i.exec(head)?.[1];
+  const label = metaCharset(head);
   if (!label) return 'utf-8';
   try { new TextDecoder(label); return label; } catch { return 'utf-8'; }
+}
+
+function metaCharset(head: string) {
+  for (const tag of head.match(/<meta\b[^>]*>/gi) ?? []) {
+    const attrs = new Map<string, string>();
+    for (const match of tag.slice(5).matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>=]+)))?/g)) {
+      const name = match[1].toLowerCase();
+      if (!attrs.has(name)) attrs.set(name, (match[2] ?? match[3] ?? match[4] ?? '').trim());
+    }
+    const declared = attrs.get('charset');
+    if (declared) return declared;
+    if (attrs.get('http-equiv')?.toLowerCase() === 'content-type') {
+      const label = /charset\s*=\s*["']?\s*([^"'\s;]+)/i.exec(attrs.get('content') ?? '')?.[1];
+      if (label) return label;
+    }
+  }
+  return undefined;
 }
 
 function encodableAnchorId(id: string) {
