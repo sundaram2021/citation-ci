@@ -294,7 +294,16 @@ async function main() {
     const robotsAllow = (target: URL) => discovery.robots.state === 'missing' ? true :
       Boolean(robotsPolicy) && robotsAllows(target, robotsPolicy!, discoveryDeadline) === true;
     let baselineBudgetWarning = false;
+    let baselineDeadlineWarning = false;
     const baselinePolicy = { ...policy, verifyTopAnchor: true, deadline: discoveryDeadline, beforeRequest: async (target: URL) => {
+      if (Date.now() >= discoveryDeadline) {
+        if (!baselineDeadlineWarning) {
+          baselineDeadlineWarning = true;
+          discovery.coverage = 'partial';
+          if (discovery.warnings.length < 50) discovery.warnings.push('external baseline discovery deadline reached');
+        }
+        return false;
+      }
       if (!pathInCrawlScope(target.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) return false;
       if (robotsBlocked.has(target.href)) return false;
       if (!robotsAllow(target)) return false;
@@ -321,7 +330,8 @@ async function main() {
     const pendingBaselines = baselineGroups.values();
     async function baselineWorker() {
       for (const urls of pendingBaselines) {
-        const findings = await inspectDocument(urls, production, baselinePolicy);
+        const signal = AbortSignal.timeout(Math.max(1, Math.min(requestTimeout, discoveryDeadline - Date.now())));
+        const findings = await inspectDocument(urls, production, {...baselinePolicy, signal});
         for (const [position, url] of urls.entries()) discovery.baseline.set(url.href, findings[position]);
       }
     }
@@ -362,7 +372,7 @@ async function main() {
         const {url, count, engines} = citations[index];
         const path = url.pathname + (url.search ? '?[redacted]' : '') + url.hash;
         const detail = (text: string) => isSensitiveTarget(url) && url.search ? text.replaceAll(url.search, '?[redacted]') : text;
-        rows[index] = {path, count, engines: [...engines].sort(), sources: citations[index].sources?.slice(0, 5), verdict: verdict(live[position], next[position]),
+        rows[index] = {path, count, engines: [...engines].sort(), sources: citations[index].sources, verdict: verdict(live[position], next[position]),
           production: detail(live[position].detail), preview: bypass ? detail(next[position].detail).replaceAll(bypass, '[redacted]') : detail(next[position].detail)};
       }
     }
@@ -446,6 +456,7 @@ async function main() {
   if (values.output && externalDiscovery && externalDiscovery.stats.references === 0 &&
       !existingInventory?.discovery.github && !loadedDiscovery?.github)
     throw new Error('GitHub external discovery verified no references; refusing to generate an empty inventory');
+  let truncatedReferences = 0;
   if (values.output) {
     const references = new Map<string, JsonReference[]>();
     const now = new Date().toISOString();
@@ -455,7 +466,15 @@ async function main() {
         provider: 'github' as const, repository: source.repo, commit: source.commit, path: source.path,
         ...(source.line ? { line: source.line } : {}), permalink: source.permalink, verifiedAt: source.verifiedAt ?? now
       }));
-      if (items.length) references.set(relativeTarget(citation.url), items);
+      if (items.length) {
+        // The inventory schema bounds references per target; keep the deterministic first 100.
+        if (items.length > 100) truncatedReferences++;
+        references.set(relativeTarget(citation.url), items.slice(0, 100));
+      }
+    }
+    if (truncatedReferences) {
+      externalWarnings.push(`${truncatedReferences} target(s) had more than 100 references; only the first 100 were stored`);
+      if (externalDiscovery) externalDiscovery.coverage = 'partial';
     }
     // Re-exporting a saved inventory must not upgrade coverage or drop its saved discovery metadata.
     const savedProduction = loadedDiscovery?.production;

@@ -164,10 +164,10 @@ runs:
           while IFS= read -r pattern; do [[ -n "$pattern" ]] && args+=(--exclude-path "$pattern"); done <<< "$EXCLUDE_PATHS"
         fi
         if [[ -n "$VERCEL_PROJECT" ]]; then args+=(--vercel-project "$VERCEL_PROJECT"); fi
+        if [[ -n "$GITHUB_ORG" ]]; then args+=(--github-org "$GITHUB_ORG"); fi
+        if [[ -n "$GITHUB_REPO" ]]; then args+=(--github-repo "$GITHUB_REPO"); fi
         if [[ -n "$EXTERNAL_DISCOVERY" ]]; then
           args+=(--external-discovery "$EXTERNAL_DISCOVERY" --github-max-results "$GITHUB_MAX_RESULTS" --github-max-requests "$GITHUB_MAX_REQUESTS")
-          if [[ -n "$GITHUB_ORG" ]]; then args+=(--github-org "$GITHUB_ORG"); fi
-          if [[ -n "$GITHUB_REPO" ]]; then args+=(--github-repo "$GITHUB_REPO"); fi
         fi
         if [[ -n "$INVENTORY_OUTPUT" ]]; then args+=(--output "$INVENTORY_OUTPUT"); fi
         if [[ -n "$COMMIT_SHA" ]]; then args+=(--commit "$COMMIT_SHA"); fi

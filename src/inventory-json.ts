@@ -289,7 +289,7 @@ export function mergeInventory(existing: JsonInventory | undefined, site: URL, u
       stats.verifiedReferences++;
       byIdentity.set(identity, ref);
     }
-    item.references = [...byIdentity.values()].sort(compareReferences);
+    item.references = [...byIdentity.values()].sort(compareReferences).slice(0, MAX_REFERENCES_PER_TARGET);
   }
   for (const item of targets.values()) {
     item.discoverySources.sort();

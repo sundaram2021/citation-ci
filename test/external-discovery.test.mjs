@@ -379,6 +379,17 @@ test('a preview refresh compares retained inventory targets that are no longer d
   assert.ok(inventory.targets.some(target => target.url === '/extra'));
 });
 
+test('structured JSON output keeps every source for a target', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-sources-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const links = Array.from({length: 6}, () => `[Keys](${production.origin}/guide#keys)`);
+  const result = await run(dir, transport(production.origin, {links}), production.origin, ['--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const row = JSON.parse(result.stdout).rows.find(item => item.path === '/guide#keys');
+  assert.equal(row.sources.length, 6);
+});
+
 test('re-exporting a JSON inventory preserves its saved discovery metadata', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'external-reexport-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
@@ -407,4 +418,7 @@ test('refresh workflow example never pushes to a protected branch directly', asy
   assert.ok(yaml.includes('inventory-output: citation-inventory.json'));
   assert.ok(yaml.includes('gh pr create'));
   assert.doesNotMatch(yaml, /git push origin (main|master)/);
+  const action = await readFile('action.yml', 'utf8');
+  assert.ok(action.indexOf('--github-org') < action.indexOf('--external-discovery'),
+    'github-org must be forwarded so the CLI rejects it without external-discovery');
 });

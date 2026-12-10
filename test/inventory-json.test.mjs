@@ -77,6 +77,19 @@ test('refuses to write an empty inventory', async t => {
   await assert.rejects(stat(file), /ENOENT/);
 });
 
+test('caps references per target when merging', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'inventory-cap-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const file = join(dir, 'inventory.json');
+  const references = Array.from({length: 101}, (_, index) => reference('a.md', index + 1));
+  const {inventory} = mergeInventory(undefined, site, {
+    references: new Map([['/a', references]]), productionTargets: new Set(), now
+  });
+  assert.equal(inventory.targets[0].references.length, 100);
+  await writeInventoryJson(file, inventory, site);
+  assert.equal((await readInventoryJson(site, file)).inventory.targets[0].references.length, 100);
+});
+
 test('drops sensitive targets from an existing inventory when merging', () => {
   const existing = {schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: now, discovery: {},
     targets: [{url: '/legacy?token=x', discoverySources: ['file'], references: []}]};
@@ -129,9 +142,8 @@ test('refuses to replace a readable inventory with one that fails reader limits'
   t.after(() => rm(dir, {recursive: true, force: true}));
   const file = join(dir, 'inventory.json');
   const references = Array.from({length: 101}, (_, index) => reference('a.md', index + 1));
-  const {inventory} = mergeInventory(undefined, site, {
-    references: new Map([['/a', references]]), productionTargets: new Set(), now
-  });
+  const inventory = {schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: now, discovery: {},
+    targets: [{url: '/a', discoverySources: [], references}]};
   await assert.rejects(writeInventoryJson(file, inventory, site), /at most 100/);
   await assert.rejects(stat(file), /ENOENT/);
 });

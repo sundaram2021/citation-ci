@@ -220,6 +220,33 @@ test('marks skipped scopes partial when the first scope fills the result limit',
   assert.ok(result.warnings.some(warning => /before searching every scope/.test(warning)));
 });
 
+test('keeps complete coverage when matches exactly fill the result cap', async () => {
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') return search([item('acme/docs', 'a.md'), item('acme/docs', 'b.md')]);
+    if (url.pathname.endsWith('/commits/HEAD')) return Response.json({sha: commit});
+    return file('[Guide](https://docs.test/guide)');
+  };
+  const result = await discoverExternal(site, {...options('acme'), maxResults: 2}, get);
+  assert.equal(result.coverage, 'complete');
+  assert.equal(result.stats.files, 2);
+});
+
+test('retries a secondary rate limit returned as 403 with Retry-After', async () => {
+  let attempts = 0;
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') {
+      if (attempts++ === 0) return new Response('{}', {status: 403, headers: {'retry-after': '0.05'}});
+      return search([]);
+    }
+    throw new Error('unexpected request');
+  };
+  const result = await discoverExternal(site, options('acme'), get);
+  assert.equal(attempts, 2);
+  assert.equal(result.coverage, 'complete');
+});
+
 test('skips private repositories and keeps earlier candidates after a transient search failure', async () => {
   const get = async input => {
     const url = new URL(input);

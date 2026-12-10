@@ -119,8 +119,11 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
       stats.requests++;
       const response = await get(API + path, { headers, redirect: 'error',
         signal: AbortSignal.timeout(Math.max(1, Math.min(timeout, deadline - now()))) });
+      const retryAfterHeader = Number(response.headers.get('retry-after'));
+      // GitHub returns secondary limits as 403 with Retry-After even when the primary quota remains.
       const rateLimited = response.status === 429 || response.status === 503 ||
-        (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0');
+        (response.status === 403 && (response.headers.get('x-ratelimit-remaining') === '0' ||
+          (Number.isFinite(retryAfterHeader) && retryAfterHeader > 0)));
       if (!rateLimited) return response;
       const retryAfter = Number(response.headers.get('retry-after'));
       const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : undefined;
@@ -144,10 +147,12 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
 
   const candidates = new Map<string, Candidate>();
   const host = site.hostname;
+  let truncated = false;
   try {
   search: for (const scope of scopes) {
     for (let page = 1; ; page++) {
       if (candidates.size >= maxResults) {
+        truncated = true;
         partial(`GitHub search reached the ${maxResults} file limit before searching every scope`);
         break search;
       }
@@ -162,10 +167,13 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
         throw new Error('Invalid GitHub search response');
       if (body.incomplete_results) partial('GitHub search reported incomplete results');
       const total = body.total_count as number;
-      if (total > maxResults) partial(`GitHub search matched ${total} files; only the first ${maxResults} were considered`);
+      if (total > maxResults) {
+        truncated = true;
+        partial(`GitHub search matched ${total} files; only the first ${maxResults} were considered`);
+      }
       const items = body.items as unknown[];
       for (const raw of items) {
-        if (candidates.size >= maxResults) break;
+        if (candidates.size >= maxResults) { truncated = true; break; }
         if (!raw || typeof raw !== 'object') continue;
         const item = raw as Record<string, unknown>;
         const repositoryInfo = item.repository as Record<string, unknown> | undefined;
@@ -196,7 +204,7 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
     // A transient search failure keeps candidates from earlier pages and scopes verifiable.
     else partial(`GitHub search stopped early: ${message}`);
   }
-  if (candidates.size >= maxResults)
+  if (truncated)
     partial(`GitHub search reached the ${maxResults}-file limit; additional matches were not considered`);
   if (!candidates.size) return { references: new Map(), coverage, warnings: warnings.get(), scopes, stats };
 
