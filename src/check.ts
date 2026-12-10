@@ -17,7 +17,41 @@ export function site(value: string): URL {
   return url;
 }
 
-function anchorIds(html: string, mode: 'headings' | 'all' = 'all') {
+const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr']);
+
+// XML parsing keeps self-closing headings from absorbing sibling content in XHTML.
+function xmlAnchorIds(html: string, mode: 'headings' | 'all') {
+  const ids = new Set<string>();
+  const open: string[] = [];
+  let headingDepth = 0;
+  for (const tag of htmlTags(html)) {
+    if (tag.closing) {
+      const index = open.lastIndexOf(tag.name);
+      if (index < 0) continue;
+      while (open.length > index) {
+        const name = open.pop()!;
+        if (/^h[1-6]$/.test(name)) headingDepth--;
+      }
+      continue;
+    }
+    const heading = /^h[1-6]$/.test(tag.name);
+    const id = tag.attrs.get('id');
+    if (id && (mode === 'all' || heading || headingDepth > 0)) ids.add(id);
+    if (mode === 'all' && tag.name === 'a') {
+      const name = tag.attrs.get('name');
+      if (name) ids.add(name);
+    }
+    if (!tag.selfClosing && !VOID_ELEMENTS.has(tag.name)) {
+      open.push(tag.name);
+      if (heading) headingDepth++;
+    }
+  }
+  return ids;
+}
+
+function anchorIds(html: string, mode: 'headings' | 'all' = 'all', xml = false) {
+  if (xml) return xmlAnchorIds(html, mode);
   const ids = new Set<string>();
   const stack: { node: DefaultTreeAdapterTypes.Node; inHeading: boolean }[] = [{ node: parse(html), inHeading: false }];
   while (stack.length) {
@@ -77,9 +111,9 @@ function detectCharset(bytes: Buffer) {
 function metaCharset(head: string) {
   for (const { name, attrs } of htmlTags(head)) {
     if (name !== 'meta') continue;
-    const declared = attrs.get('charset');
+    const declared = attrs.get('charset')?.trim();
     if (declared) return declared;
-    if (attrs.get('http-equiv')?.toLowerCase() === 'content-type') {
+    if (attrs.get('http-equiv')?.trim().toLowerCase() === 'content-type') {
       const label = /charset\s*=\s*["']?\s*([^"'\s;]+)/i.exec(attrs.get('content') ?? '')?.[1];
       if (label) return label;
     }
@@ -88,7 +122,9 @@ function metaCharset(head: string) {
 }
 
 // Scans real start tags only: quoted attribute values and raw-text elements cannot yield meta declarations.
-function* htmlTags(html: string) {
+type HtmlTag = { name: string; attrs: Map<string, string>; closing: boolean; selfClosing: boolean };
+
+function* htmlTags(html: string): Generator<HtmlTag> {
   const lower = html.toLowerCase();
   let i = html.indexOf('<');
   while (i >= 0) {
@@ -102,8 +138,15 @@ function* htmlTags(html: string) {
       i = html.indexOf('<', end < 0 ? html.length : end + 1);
       continue;
     }
-    const name = /^<([a-zA-Z][^\s/>]*)/.exec(html.slice(i, i + 64))?.[1]?.toLowerCase();
+    const closing = html[i + 1] === '/';
+    const name = (closing ? /^<\/([a-zA-Z][^\s/>]*)/ : /^<([a-zA-Z][^\s/>]*)/).exec(html.slice(i, i + 64))?.[1]?.toLowerCase();
     if (!name) { i = html.indexOf('<', i + 1); continue; }
+    if (closing) {
+      const end = html.indexOf('>', i);
+      yield { name, attrs: new Map(), closing: true, selfClosing: true };
+      i = html.indexOf('<', end < 0 ? html.length : end + 1);
+      continue;
+    }
     const attrs = new Map<string, string>();
     let j = i + 1 + name.length;
     for (;;) {
@@ -129,13 +172,14 @@ function* htmlTags(html: string) {
           j += value.length;
         }
       }
-      if (!attrs.has(attr.toLowerCase())) attrs.set(attr.toLowerCase(), value.trim());
+      if (!attrs.has(attr.toLowerCase())) attrs.set(attr.toLowerCase(), value);
     }
+    const selfClosing = /\/\s*>$/.test(html.slice(i, j));
     if (['script', 'style', 'template', 'textarea', 'title'].includes(name)) {
       const close = lower.indexOf('</' + name, j);
       j = close < 0 ? html.length : close;
     }
-    yield { name, attrs };
+    yield { name, attrs, closing: false, selfClosing };
     i = html.indexOf('<', j);
   }
 }
@@ -221,9 +265,10 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
             const body = await readHtml(res);
             if (policy.errorPageMarker && body.includes(policy.errorPageMarker))
               return all('broken', 'matched configured error page marker');
-            if (needsIds) ids = anchorIds(body, 'all');
+            const xml = /^application\/xhtml\+xml(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '');
+            if (needsIds) ids = anchorIds(body, 'all', xml);
             if (policy.anchorSink) {
-              const discovered = anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings');
+              const discovered = anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings', xml);
               for (const id of discovered) {
                 if (overrideHash !== undefined && id !== explicitLandingAnchor) continue;
                 if (policy.anchorSink.has(id)) continue;

@@ -36,6 +36,7 @@ const MAX_LOCATIONS_PER_SITEMAP = 10000;
 const MAX_ROBOTS_LINES = 10000;
 const MAX_LOCATION_LENGTH = 8192;
 const MAX_TOTAL_PAGE_URL_LENGTH = 8 * 1024 * 1024;
+const MAX_TOTAL_INDEX_LINK_LENGTH = 8 * 1024 * 1024;
 const MAX_TOTAL_ANCHOR_URL_LENGTH = 8 * 1024 * 1024;
 const MAX_PATH_FILTERS = 50;
 const MAX_PATH_FILTER_LENGTH = 256;
@@ -312,6 +313,8 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   const parsedSitemaps = new Set<string>();
   const parsedDepth = new Map<string, number>();
   const parsedLinks = new Map<string, URL[]>();
+  const sitemapAliases = new Map<string, string>();
+  let totalIndexLinkLength = 0;
   let retriedDepthSkipped = false;
   const pages = new Map<string, URL>();
   let sitemapDocuments = 0;
@@ -398,7 +401,9 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         doc = parseXml(new TextDecoder('utf-8', { fatal: true }).decode(await bodyBytes(response, deadline)), deadline);
       } catch (error) {
         if (error instanceof AlreadyParsed) {
-          // A redirect to a parsed index still identifies the fallback root for the depth retry.
+          // A redirect to a parsed index still identifies the fallback root for the depth retry,
+          // and the alias mapping lets the replay follow the parsed index behind it.
+          if (error.url !== item.url.href) sitemapAliases.set(item.url.href, error.url);
           if (item.url.href === fallbackUrl.href) fallbackFinalUrl = error.url;
           continue;
         }
@@ -409,6 +414,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       }
       parsedSitemaps.add(finalSitemapUrl.href);
       parsedDepth.set(finalSitemapUrl.href, item.depth);
+      if (finalSitemapUrl.href !== item.url.href) sitemapAliases.set(item.url.href, finalSitemapUrl.href);
       if (item.url.href === fallbackUrl.href) fallbackFinalUrl = finalSitemapUrl.href;
       sitemapDocuments++;
       await response?.body?.cancel();
@@ -416,13 +422,19 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       if (doc.invalidLocations) { coverage = 'partial'; warn('one or more sitemap locations contain child elements'); }
       if (doc.malformedStructure) { coverage = 'partial'; warn('sitemap contains malformed same-namespace entry structure'); }
       if (doc.emptyIndex) { coverage = 'partial'; warn(`sitemap ${item.url.pathname} contains an empty sitemap index`); }
-      const indexLinks: URL[] = [];
+      const indexLinks = new Map<string, URL>();
       for (const raw of doc.locations) {
         let url: URL;
         try { url = sitemapUrl(raw, finalSitemapUrl, origin); }
         catch (error) { coverage = 'partial'; warn(error instanceof Error ? error.message : 'invalid sitemap entry'); continue; }
         if (doc.kind === 'sitemapindex') {
-          indexLinks.push(url);
+          if (!indexLinks.has(url.href)) {
+            if (totalIndexLinkLength + url.href.length > MAX_TOTAL_INDEX_LINK_LENGTH) {
+              coverage = 'partial'; warn('sitemap index link inventory limit reached'); break;
+            }
+            totalIndexLinkLength += url.href.length;
+            indexLinks.set(url.href, url);
+          }
           if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href) || parsedSitemaps.has(url.href)) continue;
           if (queuedSitemaps.size >= queueCapacity) {
             coverage = 'partial'; warn('sitemap queue limit reached'); break;
@@ -444,7 +456,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
           }
         }
       }
-      parsedLinks.set(finalSitemapUrl.href, indexLinks);
+      parsedLinks.set(finalSitemapUrl.href, [...indexLinks.values()]);
     }
     // Declared sitemaps can be stale, empty, or filtered down to nothing, so a working /sitemap.xml gets one bounded attempt.
     if (pages.size) break;
@@ -459,8 +471,9 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       while (pending.length) {
         const { root, depth } = pending.shift()!;
         for (const link of parsedLinks.get(root) ?? []) {
-          if (parsedSitemaps.has(link.href)) {
-            if (!visited.has(link.href)) { visited.add(link.href); pending.push({ root: link.href, depth: depth + 1 }); }
+          const destination = sitemapAliases.get(link.href) ?? link.href;
+          if (parsedSitemaps.has(destination)) {
+            if (!visited.has(destination)) { visited.add(destination); pending.push({ root: destination, depth: depth + 1 }); }
             continue;
           }
           if (depth + 1 > options.maxDepth || seenSitemaps.has(link.href) || queuedSitemaps.has(link.href) || replayed.has(link.href)) continue;
