@@ -98,6 +98,7 @@ export function targetUrl(raw: string, site: URL) {
   let url: URL;
   try { url = new URL(raw, site); } catch { fail('target url is not a valid URL'); }
   if (url.origin !== site.origin || url.username || url.password) fail('target url must stay on the production origin without credentials');
+  if (isSensitiveTarget(url)) fail('target url must not contain credential-like query parameters');
   if (relativeTarget(url) !== raw) fail('target url must be a canonical origin-relative path');
   return url;
 }
@@ -193,6 +194,7 @@ export function parseInventoryJson(text: string, site: URL): JsonInventory {
   }
   if (!Array.isArray(raw.targets) || raw.targets.length > MAX_TARGETS)
     fail(`targets must be an array of at most ${MAX_TARGETS}`);
+  if (raw.targets.length === 0) fail('targets must contain at least one target');
   const targets = raw.targets.map((value: unknown) => target(value, site));
   const seen = new Set<string>();
   let references = 0;

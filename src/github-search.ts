@@ -147,7 +147,10 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
   try {
   search: for (const scope of scopes) {
     for (let page = 1; ; page++) {
-      if (candidates.size >= maxResults) break search;
+      if (candidates.size >= maxResults) {
+        partial(`GitHub search reached the ${maxResults} file limit before searching every scope`);
+        break search;
+      }
       if (page > Math.ceil(MAX_SEARCH_RESULTS / PAGE_SIZE)) break;
       if (now() >= deadline) throw new BudgetReached('GitHub discovery deadline reached');
       stats.searchRequests++;

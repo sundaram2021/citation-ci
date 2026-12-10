@@ -203,6 +203,23 @@ test('marks a search that reaches its result limit partial', async () => {
   assert.equal(result.stats.files, 1);
 });
 
+test('marks skipped scopes partial when the first scope fills the result limit', async () => {
+  const queries = [];
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') {
+      queries.push(url.searchParams.get('q'));
+      return search([item('acme/docs', 'a.md'), item('acme/docs', 'b.md')]);
+    }
+    if (url.pathname.endsWith('/commits/HEAD')) return Response.json({sha: commit});
+    return file('[Guide](https://docs.test/guide)');
+  };
+  const result = await discoverExternal(site, {...options('acme'), repo: 'acme/docs', maxResults: 1}, get);
+  assert.equal(result.coverage, 'partial');
+  assert.equal(queries.length, 1);
+  assert.ok(result.warnings.some(warning => /before searching every scope/.test(warning)));
+});
+
 test('finishes in-flight file reads when the request budget is exhausted', async () => {
   let active = 0, peak = 0;
   const get = async input => {

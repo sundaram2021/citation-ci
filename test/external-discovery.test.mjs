@@ -10,22 +10,24 @@ import {parseInventoryJson} from '../src/inventory-json.ts';
 const commit = 'd'.repeat(40);
 const blob = 'e'.repeat(40);
 
-async function startProduction({robots = 200} = {}) {
+async function startProduction({robots = 200, robotsBody = 'User-agent: *\nAllow: /\n', topAnchor = false,
+  extraBody = '<p>Extra</p>'} = {}) {
   const requests = [];
   const server = createServer((request, response) => {
     const path = new URL(request.url, 'http://127.0.0.1').pathname;
     requests.push(path);
     if (path === '/robots.txt') {
       if (robots !== 200) { response.writeHead(robots); response.end('unavailable'); return; }
-      response.writeHead(200, {'content-type': 'text/plain'}); response.end('User-agent: *\nAllow: /\n'); return;
+      response.writeHead(200, {'content-type': 'text/plain'}); response.end(robotsBody); return;
     }
     if (path === '/sitemap.xml') {
       response.writeHead(200, {'content-type': 'application/xml'});
       response.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/guide</loc></url></urlset>`);
       return;
     }
-    if (path === '/guide') { response.writeHead(200, {'content-type': 'text/html'}); response.end('<h2 id="keys">Keys</h2><span id="legacy">Legacy</span>'); return; }
-    if (path === '/extra') { response.writeHead(200, {'content-type': 'text/html'}); response.end('<p>Extra</p>'); return; }
+    if (path === '/guide') { response.writeHead(200, {'content-type': 'text/html'});
+      response.end(`${topAnchor ? '<div id="top"></div>' : ''}<h2 id="keys">Keys</h2><span id="legacy">Legacy</span>`); return; }
+    if (path === '/extra') { response.writeHead(200, {'content-type': 'text/html'}); response.end(extraBody); return; }
     response.writeHead(404, {'content-type': 'text/html'}); response.end('missing');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -33,14 +35,15 @@ async function startProduction({robots = 200} = {}) {
   return {origin, requests, close: () => new Promise(resolve => server.close(resolve))};
 }
 
-function transport(origin, {items, unauthorized} = {}) {
+function transport(origin, {items, unauthorized, extraFragments = false} = {}) {
   const readme = [
     `[Keys](${origin}/guide#keys)`,
     `[Keys again](${origin}/guide#keys)`,
     `[Extra](${origin}/extra)`,
     `[Legacy](${origin}/guide#legacy)`,
     `[Secret](${origin}/auth?token=hidden)`,
-    '[Foreign](https://other.test/nope)'
+    '[Foreign](https://other.test/nope)',
+    ...(extraFragments ? [`[A](${origin}/extra#a)`, `[B](${origin}/extra#b)`] : [])
   ].join('\n');
   const search = items ?? [{path: 'README.md', sha: blob, repository: {full_name: 'acme/docs'}}];
   return `const realFetch = globalThis.fetch;
@@ -66,7 +69,7 @@ function transport(origin, {items, unauthorized} = {}) {
     if (url.hostname === 'preview.test') {
       if (url.pathname === '/auth') throw new Error('sensitive target must never be requested');
       if (url.pathname === '/guide') return new Response('<h2>Keys moved</h2>', {headers: {'content-type': 'text/html'}});
-      if (url.pathname === '/extra') return new Response('<p>Extra</p>', {headers: {'content-type': 'text/html'}});
+      if (url.pathname === '/extra') return new Response('<p>Extra</p><span id="a"></span><span id="b"></span>', {headers: {'content-type': 'text/html'}});
     }
     throw new Error('unexpected request ' + url.href);
   };`;
@@ -263,6 +266,101 @@ test('external baselines fail closed when robots.txt is unreadable', async t => 
   assert.ok(report.rows.every(row => row.verdict === 'inconclusive'));
   assert.ok(!production.requests.includes('/extra'));
   assert.ok(report.rows.every(row => !row.path.startsWith('/extra') || /blocked/.test(row.production)));
+});
+
+test('an empty robots.txt permits external baseline inspection', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-empty-robots-'));
+  const production = await startProduction({robotsBody: ''});
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const result = await run(dir, transport(production.origin), production.origin, ['--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  const extra = report.rows.find(row => row.path === '/extra');
+  assert.equal(extra.verdict, 'pass');
+  assert.ok(production.requests.includes('/extra'));
+});
+
+test('external baselines inspect each document once for all fragments', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-baseline-groups-'));
+  const production = await startProduction({extraBody: '<p>Extra</p><span id="a"></span><span id="b"></span>'});
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const result = await run(dir, transport(production.origin, {extraFragments: true}), production.origin, ['--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  for (const path of ['/extra#a', '/extra#b']) assert.equal(report.rows.find(row => row.path === path).verdict, 'pass');
+  assert.equal(production.requests.filter(path => path === '/extra').length, 1);
+});
+
+test('reloaded automatic inventories keep explicit #top anchor semantics', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-top-anchor-'));
+  const production = await startProduction({topAnchor: true});
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventory = method => ({
+    schemaVersion: 1, productionOrigin: production.origin + '/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method, coverage: 'complete'}},
+    targets: [{url: '/guide#top', discoverySources: ['sitemap'], references: []}]
+  });
+  const automatic = join(dir, 'automatic.json');
+  await writeFile(automatic, JSON.stringify(inventory('sitemap')));
+  const runFile = file => spawnCli(['--import', 'data:text/javascript;base64,' + Buffer.from(transport(production.origin)).toString('base64'),
+    'src/cli.ts', '--production', production.origin, '--preview', 'https://preview.test', '--file', file, '--json'], {...process.env});
+  const strict = await runFile(automatic);
+  assert.equal(strict.status, 1, strict.stderr);
+  const row = JSON.parse(strict.stdout).rows.find(item => item.path === '/guide#top');
+  assert.equal(row.verdict, 'regression');
+  assert.equal(row.preview, 'missing HTML anchor');
+  const manual = join(dir, 'manual.json');
+  await writeFile(manual, JSON.stringify(inventory('file')));
+  const lenient = await runFile(manual);
+  assert.equal(lenient.status, 0, lenient.stderr);
+  assert.equal(JSON.parse(lenient.stdout).rows[0].verdict, 'pass');
+});
+
+test('saved partial discovery coverage keeps discovery incomplete', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-partial-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const file = join(dir, 'inventory.json');
+  await writeFile(file, JSON.stringify({
+    schemaVersion: 1, productionOrigin: production.origin + '/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'sitemap', coverage: 'partial'}},
+    targets: [{url: '/extra', discoverySources: ['sitemap'], references: []}]
+  }));
+  const result = await spawnCli(['--import', 'data:text/javascript;base64,' + Buffer.from(transport(production.origin)).toString('base64'),
+    'src/cli.ts', '--production', production.origin, '--preview', 'https://preview.test', '--file', file, '--json'],
+    {...process.env, GITHUB_OUTPUT: join(dir, 'output')});
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(JSON.parse(result.stdout).summary, /saved inventory coverage partial/);
+  assert.match(await readFile(join(dir, 'output'), 'utf8'), /discovery-complete=false/);
+});
+
+test('a file input merges into an existing output inventory', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-merge-output-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const citations = join(dir, 'citations.txt');
+  await writeFile(citations, 'https://docs.test/guide\n');
+  const output = join(dir, 'existing.json');
+  await writeFile(output, JSON.stringify({
+    schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'file', coverage: 'complete'}},
+    targets: [{url: '/legacy-only', discoverySources: ['file'], references: []}]
+  }));
+  const result = await spawnCli(['src/cli.ts', '--production', 'https://docs.test', '--file', citations,
+    '--output', output, '--json'], {...process.env});
+  assert.equal(result.status, 0, result.stderr);
+  const inventory = parseInventoryJson(await readFile(output, 'utf8'), new URL('https://docs.test'));
+  assert.deepEqual(inventory.targets.map(target => target.url), ['/guide', '/legacy-only']);
+});
+
+test('comparison-only runs without GitHub references do not throw', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-empty-comparison-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const result = await run(dir, transport(production.origin, {items: []}), production.origin, ['--json']);
+  assert.doesNotMatch(result.stderr, /refusing to generate an empty inventory/);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.external.stats.references, 0);
+  assert.match(await readFile(join(dir, 'output'), 'utf8'), /comparison-complete=true/);
 });
 
 test('refresh workflow example never pushes to a protected branch directly', async () => {

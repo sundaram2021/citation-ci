@@ -93,12 +93,17 @@ async function main() {
   const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
   if (bypass && (!preview || preview.protocol !== 'https:' || !/^[!-~]+$/.test(bypass)))
     throw new Error('Vercel protection bypass requires an HTTPS preview and a valid header value');
+  const loaded = values.file ? await loadInventory(production, values.file) : undefined;
+  const loadedDiscovery = loaded?.json?.discovery;
+  // An inventory saved from automatic discovery keeps explicit #top anchor semantics when reloaded.
+  const strictTop = Boolean(values['auto-discover']) ||
+    ['sitemap', 'crawl', 'combined'].includes(loadedDiscovery?.production?.method ?? '');
   const previewPolicy = {
     ...policy,
-    ...(values['auto-discover'] ? { verifyTopAnchor: true } : {}),
+    ...(strictTop ? { verifyTopAnchor: true } : {}),
     ...(bypass ? { headers: {'x-vercel-protection-bypass': bypass} } : {})
   };
-  const loaded = values.file ? await loadInventory(production, values.file) : undefined;
+  const comparisonPolicy = strictTop ? { ...policy, verifyTopAnchor: true } : policy;
   let citations = loaded ? loaded.citations : values['source-repo'] ?
     await discover(production, values['source-repo'], values['source-path']) : [];
   let autoDiscovery: (SitemapResult & { method: 'sitemap' | 'crawl' | 'combined'; fallbackReason?: string; robotsBlocked: number }) | undefined;
@@ -107,9 +112,12 @@ async function main() {
   const includeMatchers = compilePathMatchers(includePaths, 'include');
   const excludeMatchers = compilePathMatchers(excludePaths, 'exclude');
   const crawlSeedPaths = new Set(['/']);
+  // Production discovery and any external baseline fallback share one deadline and request budget.
+  const discoveryDeadline = Date.now() + discoveryTimeout;
+  const discoveryBudget = { remaining: maxPages + 2000 };
   if (values['auto-discover']) {
-    const deadline = Date.now() + discoveryTimeout;
-    const requestBudget = { remaining: maxPages + 2000 };
+    const deadline = discoveryDeadline;
+    const requestBudget = discoveryBudget;
     const discoveryOptions = {
       maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
       deadline, requestBudget, includePaths, excludePaths,
@@ -192,8 +200,9 @@ async function main() {
     else productionTargets.add(relativeTarget(url));
   };
   for (const citation of citations) recordProductionTarget(citation.url);
-  let existingInventory: JsonInventory | undefined = loaded?.json;
-  if (values.output && !existingInventory) {
+  // The destination inventory is always merged, even when --file supplies the incoming targets.
+  let existingInventory: JsonInventory | undefined;
+  if (values.output) {
     try { existingInventory = (await readInventoryJson(production, values.output)).inventory; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
@@ -263,27 +272,43 @@ async function main() {
     // External anchors outside the configured discovery mode have no baseline yet; inspect them directly
     // with the same top-anchor and path/robots policy that guards preview inspection.
     const discovery = autoDiscovery;
-    const robotsPolicy = discovery.robots.state === 'available' && discovery.robots.text ?
-      parseRobots(discovery.robots.text, undefined, Date.now() + discoveryTimeout) : undefined;
+    const robotsPolicy = discovery.robots.state === 'available' && discovery.robots.text !== undefined ?
+      parseRobots(discovery.robots.text, undefined, discoveryDeadline) : undefined;
     const robotsBlocked = new Set(discovery.robotsBlockedUrls);
-    // A missing robots file permits requests; an unreadable or oversized one fails closed like discovery does.
+    // A missing robots file permits requests; an empty one allows everything; an unreadable or oversized one fails closed.
     const robotsAllow = (target: URL) => discovery.robots.state === 'missing' ? true :
-      Boolean(robotsPolicy) && robotsAllows(target, robotsPolicy!, Date.now() + discoveryTimeout) === true;
-    const baselinePolicy = { ...policy, verifyTopAnchor: true, beforeRequest: async (target: URL) => {
+      Boolean(robotsPolicy) && robotsAllows(target, robotsPolicy!, discoveryDeadline) === true;
+    let baselineBudgetWarning = false;
+    const baselinePolicy = { ...policy, verifyTopAnchor: true, deadline: discoveryDeadline, beforeRequest: async (target: URL) => {
       if (!pathInCrawlScope(target.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) return false;
       if (robotsBlocked.has(target.href)) return false;
-      return robotsAllow(target);
+      if (!robotsAllow(target)) return false;
+      if (discoveryBudget.remaining-- <= 0) {
+        if (!baselineBudgetWarning) {
+          baselineBudgetWarning = true;
+          discovery.coverage = 'partial';
+          if (discovery.warnings.length < 50) discovery.warnings.push('external baseline request limit reached');
+        }
+        return false;
+      }
+      return true;
     } };
-    const missingBaselines = citations.filter(citation => externalReferences.has(relativeTarget(citation.url)) &&
-      !discovery.baseline.has(citation.url.href));
-    const pendingBaselines = missingBaselines.values();
+    // External references on one document share a single production fetch, even with different fragments.
+    const baselineGroups = new Map<string, URL[]>();
+    for (const citation of citations) {
+      if (!externalReferences.has(relativeTarget(citation.url)) || discovery.baseline.has(citation.url.href)) continue;
+      const key = citation.url.href.split('#', 1)[0];
+      const urls = baselineGroups.get(key);
+      if (urls) urls.push(citation.url); else baselineGroups.set(key, [citation.url]);
+    }
+    const pendingBaselines = baselineGroups.values();
     async function baselineWorker() {
-      for (const citation of pendingBaselines) {
-        const [finding] = await inspectDocument([citation.url], production, baselinePolicy);
-        discovery.baseline.set(citation.url.href, finding);
+      for (const urls of pendingBaselines) {
+        const findings = await inspectDocument(urls, production, baselinePolicy);
+        for (const [position, url] of urls.entries()) discovery.baseline.set(url.href, findings[position]);
       }
     }
-    await Promise.all(Array.from({length: Math.min(concurrency, missingBaselines.length)}, baselineWorker));
+    await Promise.all(Array.from({length: Math.min(concurrency, baselineGroups.size)}, baselineWorker));
   }
   const documents = new Map<string, number[]>();
   for (const [index, citation] of citations.entries()) {
@@ -313,7 +338,7 @@ async function main() {
       }
       const [live, next] = await Promise.all([
         autoDiscovery ? Promise.resolve(indexes.map(i => baselineFinding(i) ??
-          { state: 'unknown' as const, detail: 'missing production discovery baseline' })) : inspectDocument(urls, production, policy),
+          { state: 'unknown' as const, detail: 'missing production discovery baseline' })) : inspectDocument(urls, production, comparisonPolicy),
         previewFindings
       ]);
       for (const [position, index] of indexes.entries()) {
@@ -332,10 +357,13 @@ async function main() {
   const regressions = rows.filter(row => row.verdict === 'regression').length;
   const unknown = rows.filter(row => row.verdict === 'inconclusive').length;
   const externalSummary = externalDiscovery ? `; external github: ${externalDiscovery.stats.references} verified references in ${externalDiscovery.stats.files} files across ${externalDiscovery.stats.repositories} repositories (${externalDiscovery.coverage} coverage)` : '';
+  const loadedComplete = (!loadedDiscovery?.production || loadedDiscovery.production.coverage === 'complete') &&
+    (!loadedDiscovery?.github || loadedDiscovery.github.coverage === 'complete');
   const summary = (preview ? rows.length + ' checked, ' + regressions + ' new regression' + (regressions === 1 ? '' : 's') + ', ' + unknown + ' inconclusive' +
     (autoDiscovery ? `; ${autoDiscovery.method} discovery: ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors (${autoDiscovery.coverage})` : '') :
     citations.filter(citation => !isSensitiveTarget(citation.url)).length + ' targets inventoried' +
-    (autoDiscovery ? `; ${autoDiscovery.method} discovery (${autoDiscovery.coverage})` : '')) + externalSummary;
+    (autoDiscovery ? `; ${autoDiscovery.method} discovery (${autoDiscovery.coverage})` : '')) + externalSummary +
+    (loadedComplete ? '' : '; saved inventory coverage partial');
   const lines = rows.map(row => ('[' + row.verdict + ']' + '  ' + row.path + '  | live: ' + row.production +
     '  | preview: ' + row.preview + '  | citations: ' + row.count + ' ' + row.engines.join(', ') +
     (row.sources?.length ? ' | references: ' + row.sources.length + ' | published in: ' + row.sources[0].permalink : '')).trimEnd().replace(/[\u0000-\u001f\u007f]/g, ' '));
@@ -397,7 +425,9 @@ async function main() {
     const findings = rows.filter(row => row.verdict === 'regression' || row.verdict === 'inconclusive');
     await writeFile(process.env.CITATION_COMMENT_FILE, JSON.stringify({summary, findings: findings.slice(0, 5)}));
   }
-  if (externalDiscovery && externalDiscovery.stats.references === 0 && !existingInventory?.discovery.github)
+  // A comparison-only run may legitimately find no references; only inventory generation refuses to write nothing.
+  if (values.output && externalDiscovery && externalDiscovery.stats.references === 0 &&
+      !existingInventory?.discovery.github && !loadedDiscovery?.github)
     throw new Error('GitHub external discovery verified no references; refusing to generate an empty inventory');
   if (values.output) {
     const references = new Map<string, JsonReference[]>();
@@ -421,7 +451,7 @@ async function main() {
     console.error(`Citation inventory: ${values.output} (${stats.newTargets} new targets, ${stats.existingTargets} retained targets, ${stats.verifiedReferences} verified references, ${stats.retainedReferences} retained references)`);
   }
   const discoveryComplete = (!autoDiscovery || autoDiscovery.coverage === 'complete') &&
-    (!externalDiscovery || externalDiscovery.coverage === 'complete');
+    (!externalDiscovery || externalDiscovery.coverage === 'complete') && loadedComplete;
   const comparisonComplete = !preview || inspectedComparisonGroups > 0;
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,
     `comparison-complete=${comparisonComplete}\ndiscovery-complete=${discoveryComplete}\n`);

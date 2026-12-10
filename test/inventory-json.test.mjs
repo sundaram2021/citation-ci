@@ -52,13 +52,29 @@ test('rejects unsupported or unsafe inventories', () => {
     [{targets: [{url: '/x', discoverySources: [], references: [reference('a.md', 0)]}]}, /line/],
     [{targets: [{url: '/x', discoverySources: [], references: [reference('a.md', 1), reference('a.md', 1)]}]}, /duplicate source locations/],
     [{targets: [{url: '/x', discoverySources: [], references: []}, {url: '/x', discoverySources: [], references: []}]}, /duplicate target/],
-    [{targets: 'nope'}, /targets/]
+    [{targets: 'nope'}, /targets/],
+    [{targets: []}, /at least one target/],
+    [{targets: [{url: '/x?token=secret', discoverySources: [], references: []}]}, /credential-like/]
   ];
   for (const [patch, message] of cases)
     assert.throws(() => parseInventoryJson(JSON.stringify(base(patch)), site), message);
   assert.throws(() => parseInventoryJson('{', site), /valid JSON/);
   assert.throws(() => parseInventoryJson('[]', site), /JSON object/);
   assert.throws(() => targetUrl('//evil.test/x', site), /origin-relative/);
+  assert.throws(() => targetUrl('/x?token=secret', site),
+    error => /credential-like/.test(error.message) && !error.message.includes('secret'));
+});
+
+test('refuses to write an empty inventory', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'inventory-empty-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const file = join(dir, 'inventory.json');
+  const {inventory} = mergeInventory(undefined, site, {
+    production: {method: 'file', coverage: 'complete'},
+    references: new Map(), productionTargets: new Set(), now
+  });
+  await assert.rejects(writeInventoryJson(file, inventory, site), /at least one target/);
+  await assert.rejects(stat(file), /ENOENT/);
 });
 
 test('merges conservatively, retaining old references and targets', () => {
