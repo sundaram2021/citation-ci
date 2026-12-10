@@ -34,11 +34,14 @@ const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img'
   'param', 'source', 'track', 'wbr']);
 
 // XML parsing keeps self-closing headings from absorbing sibling content in XHTML.
-function xmlAnchorIds(html: string, mode: 'headings' | 'all') {
+function xmlAnchorIds(html: string, mode: 'headings' | 'all', deadline?: number) {
   const ids = new Set<string>();
   const open: string[] = [];
   let headingDepth = 0;
-  for (const tag of htmlTags(html)) {
+  let processed = 0;
+  for (const tag of htmlTags(html, deadline)) {
+    if ((processed++ & 255) === 0 && deadline !== undefined && Date.now() >= deadline)
+      throw new Error('discovery deadline exceeded');
     if (tag.closing) {
       const index = open.lastIndexOf(localName(tag.name));
       if (index < 0) continue;
@@ -64,14 +67,32 @@ function xmlAnchorIds(html: string, mode: 'headings' | 'all') {
   return ids;
 }
 
-function anchorIds(html: string, mode: 'headings' | 'all' = 'all', xml = false) {
-  if (xml) return xmlAnchorIds(html, mode);
+function anchorIds(html: string, mode: 'headings' | 'all' = 'all', xml = false, deadline?: number) {
+  if (xml) return xmlAnchorIds(html, mode, deadline);
+  return staticDocument(html, mode, false, deadline).anchors;
+}
+
+function staticDocument(html: string, mode: 'headings' | 'all', navigation = true, deadline?: number) {
   const ids = new Set<string>();
-  const stack: { node: DefaultTreeAdapterTypes.Node; inHeading: boolean }[] = [{ node: parse(html), inHeading: false }];
+  const stack: { node: DefaultTreeAdapterTypes.Node; inHeading: boolean; inHead: boolean }[] =
+    [{ node: parse(html), inHeading: false, inHead: false }];
+  const links: string[] = [];
+  const baseHrefs: string[] = [];
+  let processed = 0;
   while (stack.length) {
-    const { node, inHeading } = stack.pop()!;
+    if ((processed++ & 255) === 0 && deadline !== undefined && Date.now() >= deadline)
+      throw new Error('discovery deadline exceeded');
+    const { node, inHeading, inHead } = stack.pop()!;
     const heading = inHeading || ('tagName' in node && /^h[1-6]$/.test(node.tagName));
     if ('attrs' in node) {
+      if (navigation && node.tagName === 'base' && inHead) {
+        const href = node.attrs.find(attr => attr.name === 'href')?.value;
+        if (href !== undefined) baseHrefs.push(href);
+      }
+      if (navigation && (node.tagName === 'a' || node.tagName === 'area')) {
+        const href = node.attrs.find(attr => attr.name === 'href')?.value;
+        if (href !== undefined) links.push(href);
+      }
       for (const attr of node.attrs) {
         const headingId = attr.name === 'id' && (mode === 'all' || heading);
         const legacyNamedAnchor = mode === 'all' && node.tagName === 'a' && attr.name === 'name';
@@ -79,9 +100,9 @@ function anchorIds(html: string, mode: 'headings' | 'all' = 'all', xml = false) 
       }
     }
     if ('childNodes' in node) for (let i = node.childNodes.length - 1; i >= 0; i--)
-      stack.push({ node: node.childNodes[i], inHeading: heading });
+      stack.push({ node: node.childNodes[i], inHeading: heading, inHead: inHead || ('tagName' in node && node.tagName === 'head') });
   }
-  return ids;
+  return { anchors: ids, links, baseHrefs };
 }
 
 async function readHtml(res: Response) {
@@ -149,10 +170,13 @@ function metaCharsets(head: string) {
 // Scans real start tags only: quoted attribute values and raw-text elements cannot yield meta declarations.
 type HtmlTag = { name: string; attrs: Map<string, string>; closing: boolean; selfClosing: boolean };
 
-function* htmlTags(html: string): Generator<HtmlTag> {
+function* htmlTags(html: string, deadline?: number): Generator<HtmlTag> {
   const lower = html.toLowerCase();
   let i = html.indexOf('<');
+  let processed = 0;
   while (i >= 0) {
+    if ((processed++ & 255) === 0 && deadline !== undefined && Date.now() >= deadline)
+      throw new Error('discovery deadline exceeded');
     if (html.startsWith('<![CDATA[', i)) {
       const end = html.indexOf(']]>', i + 9);
       i = html.indexOf('<', end < 0 ? html.length : end + 3);
@@ -234,6 +258,10 @@ export type CheckPolicy = {
   maxAnchors?: number;
   verifyTopAnchor?: boolean;
   signal?: AbortSignal;
+  beforeRequest?: (url: URL) => boolean | Promise<boolean>;
+  onDocumentLinks?: (documentUrl: URL, links: URL[]) => void;
+  onDocumentResponse?: (documentUrl: URL, contentType: string, status: number) => void;
+  deadline?: number;
 };
 
 // All citations in a group share the exact document URL, including its query.
@@ -252,6 +280,8 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
     for (let hop = 0; hop <= 8; hop++) {
       if (visited.has(current.href)) return all('broken', 'redirect loop');
       visited.add(current.href);
+      if (policy.beforeRequest && !await policy.beforeRequest(new URL(current)))
+        return all('unknown', 'request blocked by crawl policy');
       const res = await fetch(current, { redirect: 'manual', signal, headers: policy.headers });
       try {
         if ([301, 302, 303, 307, 308].includes(res.status)) {
@@ -269,6 +299,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
           current = next;
           continue;
         }
+        policy.onDocumentResponse?.(new URL(current), res.headers.get('content-type') ?? '', res.status);
         if ([204, 205, 404, 410].includes(res.status)) return all('broken', 'HTTP ' + res.status);
         if (!res.ok) return all('unknown', 'HTTP ' + res.status);
         const landedPath = current.pathname.replace(/\/+$/, '');
@@ -292,15 +323,20 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
           const hash = hashes[index];
           return Boolean(hash && (requiresAnchorCheck(citation) || hash.toLowerCase() !== '#top') && !hash.includes(':~:'));
         });
-        if (html && (needsIds || policy.errorPageMarker || policy.anchorSink)) {
+        if (html && (needsIds || policy.errorPageMarker || policy.anchorSink || policy.onDocumentLinks)) {
           try {
             const body = await readHtml(res);
             if (policy.errorPageMarker && body.includes(policy.errorPageMarker))
               return all('broken', 'matched configured error page marker');
             const xml = /^application\/xhtml\+xml(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '');
-            if (needsIds) ids = anchorIds(body, 'all', xml);
+            let parsed: ReturnType<typeof staticDocument> | undefined;
+            if (policy.onDocumentLinks || (!xml && policy.anchorSink))
+              parsed = staticDocument(body, policy.anchorMode === 'all' ? 'all' : 'headings', true, policy.deadline);
+            if (needsIds) ids = xml ? anchorIds(body, 'all', true, policy.deadline) :
+              parsed?.anchors ?? anchorIds(body, 'all', false, policy.deadline);
             if (policy.anchorSink) {
-              const discovered = anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings', xml);
+              const discovered = xml ? anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings', true, policy.deadline) :
+                parsed?.anchors ?? anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings', false, policy.deadline);
               for (const id of discovered) {
                 if (overrideHash !== undefined && id !== explicitLandingAnchor) continue;
                 if (policy.anchorSink.has(id)) continue;
@@ -311,12 +347,23 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
                 }
                 policy.anchorSink.add(id);
               }
-              if (policy.anchorFindingSink && overrideHash !== undefined && !ids) ids = anchorIds(body, 'all');
+              if (policy.anchorFindingSink && overrideHash !== undefined && !ids) ids = anchorIds(body, 'all', false, policy.deadline);
+            }
+            if (policy.onDocumentLinks && parsed) {
+              let base = new URL(current);
+              for (const href of parsed.baseHrefs) {
+                try { base = new URL(href, current); break; } catch { /* Invalid base URLs are ignored. */ }
+              }
+              const links: URL[] = [];
+              for (const href of parsed.links) {
+                try { links.push(new URL(href, base)); } catch { /* Invalid destinations are not navigable. */ }
+              }
+              policy.onDocumentLinks(new URL(current), links);
             }
           } catch (error) {
             if (policy.errorPageMarker) throw error;
             htmlError = unknown(error);
-            if (policy.anchorSink) policy.onAnchorFailure?.();
+            if (policy.anchorSink || policy.onDocumentLinks) policy.onAnchorFailure?.();
           }
         }
         const evaluate = (citation: URL, hash: string, knownAnchor = false): Finding => {

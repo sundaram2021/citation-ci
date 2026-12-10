@@ -498,6 +498,16 @@ test('caps robots.txt line processing and reports partial coverage', async () =>
   assert.match(found.warnings.join(' '),/robots.txt line limit/);
 });
 
+test('does not classify a sitemap as unavailable when robots.txt could not be read', async () => {
+  const found=await discoverSitemap(origin,{...defaults,allowEmpty:true},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',503):response('',404);
+  });
+  assert.equal(found.sitemapStatus,'incomplete');
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/robots\.txt returned HTTP 503/);
+});
+
 test('marks an invalid automatic anchor ID reported by inspection as partial coverage', async () => {
   const found=await discoverSitemap(origin,defaults,async(_url,_sink,_signal,_onLimit,_findings,_onFailure,onInvalidAnchor)=>{
     onInvalidAnchor();
