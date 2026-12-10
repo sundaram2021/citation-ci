@@ -144,6 +144,25 @@ test('meta charset prescan ignores lookalike attributes and honors http-equiv', 
   }
 });
 
+test('meta-declared UTF-16 labels are treated as UTF-8', async t => {
+  const body = '<meta charset="utf-16"><h2 id="café">Guide</h2>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'utf8'),
+    {headers: {'content-type': 'text/html'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+});
+
+test('anchors are discovered on XHTML pages', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="keys">Keys</h2></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['keys']);
+  assert.equal((await inspect(new URL('/guide#keys', origin), origin)).state, 'ok');
+});
+
 test('commented-out labels are ignored before a real declaration', async t => {
   const heads = [
     '<!-- <meta charset="not-a-charset"> --><meta charset="windows-1252">',

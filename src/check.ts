@@ -68,7 +68,10 @@ function detectCharset(bytes: Buffer) {
   const head = bytes.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?-->/g, '');
   const label = metaCharset(head);
   if (!label) return 'utf-8';
-  try { new TextDecoder(label); return label; } catch { return 'utf-8'; }
+  let encoding: string;
+  try { encoding = new TextDecoder(label).encoding; } catch { return 'utf-8'; }
+  // Browsers treat a meta-declared UTF-16 document as UTF-8; BOM and HTTP labels still decide.
+  return encoding === 'utf-16le' || encoding === 'utf-16be' ? 'utf-8' : encoding;
 }
 
 function metaCharset(head: string) {
@@ -199,7 +202,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
           return all('broken', 'redirects to homepage');
         const undeclaredParent = !acceptedParent && landedPath !== '' && citedPath.startsWith(landedPath + '/');
         const inheritedOnParent = undeclaredParent && explicitFragmentDocument !== current.pathname + current.search;
-        const html = /^text\/html(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '');
+        const html = /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '');
         let ids: Set<string> | undefined;
         let htmlError: Finding | undefined;
         const hashes = citations.map(url => overrideHash ?? url.hash);

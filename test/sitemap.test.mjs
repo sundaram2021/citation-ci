@@ -881,6 +881,37 @@ test('a trailing redirect alias does not make complete coverage partial', async 
   assert.equal(found.coverage,'complete');
 });
 
+test('replays cached index links from the fallback through a shared index', async () => {
+  const found=await discoverSitemap(origin,{...defaults,maxDepth:2},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /a.xml\n');
+    if(url.pathname==='/a.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/b.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/b.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/shared.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/shared.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/child.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/sitemap.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/shared.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/child.xml') return response('<urlset><url><loc>https://docs.example/deep</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/deep']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/nesting depth limit/);
+});
+
+test('stops before reading a new sitemap body once the document cap is reached', async () => {
+  const found=await discoverSitemap(origin,{...defaults,maxDocuments:2},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /a.xml\nSitemap: /b.xml\nSitemap: /c.xml\n');
+    if(url.pathname==='/a.xml') return response('<urlset><url><loc>https://docs.example/a</loc></url></urlset>');
+    if(url.pathname==='/b.xml') return response('<urlset><url><loc>https://docs.example/b</loc></url></urlset>');
+    if(url.pathname==='/c.xml') return response('<!DOCTYPE urlset><urlset><url><loc>https://docs.example/c</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname).sort(),['/a','/b']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/document limit/);
+  assert.doesNotMatch(found.warnings.join(' '),/could not be read/);
+});
+
 test('does not retry sitemaps that are not descendants of the root sitemap', async () => {
   const calls=[];
   await assert.rejects(discoverSitemap(origin,{...defaults,maxDepth:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
