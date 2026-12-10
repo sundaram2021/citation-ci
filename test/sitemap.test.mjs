@@ -897,6 +897,23 @@ test('replays cached index links from the fallback through a shared index', asyn
   assert.match(found.warnings.join(' '),/nesting depth limit/);
 });
 
+test('replays cached fallback links even after the fallback finds pages', async () => {
+  const found=await discoverSitemap(origin,{...defaults,maxDepth:2},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /a.xml\n');
+    if(url.pathname==='/a.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/b.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/b.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/shared.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/shared.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/child.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/sitemap.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/real.xml</loc></sitemap>'+
+      '<sitemap><loc>https://docs.example/shared.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/real.xml') return response('<urlset><url><loc>https://docs.example/a</loc></url></urlset>');
+    if(url.pathname==='/child.xml') return response('<urlset><url><loc>https://docs.example/deep</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname).sort(),['/a','/deep']);
+  assert.equal(found.coverage,'partial');
+});
+
 test('replays through a shared index reached by a fallback alias redirect', async () => {
   const found=await discoverSitemap(origin,{...defaults,maxDepth:2},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input);

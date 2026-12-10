@@ -114,6 +114,13 @@ function detectCharset(bytes: Buffer) {
   if (bytes[0] === 0xFF && bytes[1] === 0xFE) return 'utf-16le';
   if (bytes[0] === 0xFE && bytes[1] === 0xFF) return 'utf-16be';
   const head = bytes.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?-->/g, '');
+  const xmlDeclared = /^\s*<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)["']/i.exec(head)?.[1];
+  if (xmlDeclared) {
+    try {
+      const encoding = new TextDecoder(xmlDeclared).encoding;
+      return encoding === 'utf-16le' || encoding === 'utf-16be' ? 'utf-8' : encoding;
+    } catch { /* fall back to meta declarations */ }
+  }
   for (const label of metaCharsets(head)) {
     let encoding: string;
     try { encoding = new TextDecoder(label).encoding; } catch { continue; }
@@ -192,8 +199,10 @@ function* htmlTags(html: string): Generator<HtmlTag> {
     }
     const selfClosing = /\/\s*>$/.test(html.slice(i, j));
     if (!selfClosing && ['script', 'style', 'template', 'textarea', 'title'].includes(localName(name))) {
-      const close = lower.indexOf('</' + localName(name), j);
-      j = close < 0 ? html.length : close;
+      // Only a real end tag (followed by whitespace, '/', or '>') ends raw text; lookahead avoids
+      // resuming inside script strings, and the full name keeps prefixed elements closed.
+      const end = new RegExp('</' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?=[\\s/>])', 'i').exec(html.slice(j));
+      j = end ? j + end.index : html.length;
     }
     yield { name, attrs, closing: false, selfClosing };
     i = html.indexOf('<', j);

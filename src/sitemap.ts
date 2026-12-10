@@ -459,7 +459,8 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       parsedLinks.set(finalSitemapUrl.href, [...indexLinks.values()]);
     }
     // Declared sitemaps can be stale, empty, or filtered down to nothing, so a working /sitemap.xml gets one bounded attempt.
-    if (pages.size) break;
+    // Once the fallback has run, still replay its cached links even if it already found pages.
+    if (pages.size && (!fallbackTried || retriedDepthSkipped)) break;
     // Replay cached index links from the fallback root once, at depths relative to it, without
     // refetching parsed documents, so shared indexes and depth-skipped descendants are revisited.
     const fallbackRoot = fallbackFinalUrl ?? fallbackUrl.href;

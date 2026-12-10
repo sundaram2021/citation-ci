@@ -163,6 +163,31 @@ test('self-closing scripts and namespaced headings keep XHTML anchors', async t 
   assert.deepEqual([...sink], ['ns', 'after']);
 });
 
+test('prefixed XHTML scripts and script strings keep later headings', async t => {
+  const bodies = [
+    '<html xmlns="http://www.w3.org/1999/xhtml"><body><xhtml:script>var x = 1;</xhtml:script><h2 id="after">A</h2></body></html>',
+    `<script>var s = "</scriptx><meta charset='utf-8'>";</script><meta charset="windows-1252"><h2 id="café">A</h2>`,
+  ];
+  for (const body of bodies) {
+    t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+      {headers: {'content-type': 'application/xhtml+xml'}}));
+    const sink = new Set();
+    await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+    assert.deepEqual([...sink], body.includes('caf') ? ['café'] : ['after'], body);
+    t.mock.restoreAll();
+  }
+});
+
+test('XHTML pages honor an XML encoding declaration', async t => {
+  const body = '<?xml version="1.0" encoding="iso-8859-1"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="café">A</h2></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+  assert.equal((await inspect(new URL('/guide#caf%C3%A9', origin), origin)).state, 'ok');
+});
+
 test('XHTML character references decode to anchor IDs', async t => {
   const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="caf&#233;">Café</h2>' +
     '<h3 id="a&amp;b">A</h3></body></html>';
