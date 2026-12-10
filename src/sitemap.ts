@@ -378,7 +378,6 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         depthSkipped.push(item);
         continue;
       }
-      if (parsedSitemaps.size >= options.maxDocuments) { coverage = 'partial'; warn('sitemap document limit reached'); break sitemapTraversal; }
       seenSitemaps.add(item.url.href);
       let response: Response | undefined;
       let finalSitemapUrl: URL;
@@ -398,6 +397,11 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         continue;
       }
       if (parsedSitemaps.has(finalSitemapUrl.href)) { await response?.body?.cancel(); continue; }
+      if (parsedSitemaps.size >= options.maxDocuments) {
+        coverage = 'partial'; warn('sitemap document limit reached');
+        await response?.body?.cancel();
+        break sitemapTraversal;
+      }
       parsedSitemaps.add(finalSitemapUrl.href);
       parsedDepth.set(finalSitemapUrl.href, item.depth);
       parsedParent.set(finalSitemapUrl.href, item.parent ?? '');
@@ -439,13 +443,14 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     if (pages.size) break;
     // A parsed root sitemap whose descendants exceeded the depth limit is retried once from the root,
     // at each entry's depth relative to that root, so reachable grandchildren are still visited.
-    const rootDepth = parsedDepth.get(fallbackUrl.href);
+    const fallbackRoot = fallbackFinalUrl ?? fallbackUrl.href;
+    const rootDepth = parsedDepth.get(fallbackRoot);
     if (!retriedDepthSkipped && rootDepth !== undefined) {
       retriedDepthSkipped = true;
       const underFallback = (parent?: string) => {
         const visited = new Set<string>();
         for (let current = parent; current && !visited.has(current); current = parsedParent.get(current)) {
-          if (current === fallbackUrl.href || current === fallbackFinalUrl) return true;
+          if (current === fallbackRoot) return true;
           visited.add(current);
         }
         return false;
@@ -454,7 +459,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       for (const entry of retried) {
         if (seenSitemaps.has(entry.url.href) || queuedSitemaps.has(entry.url.href) || parsedSitemaps.has(entry.url.href)) continue;
         if (queuedSitemaps.size >= queueCapacity) { coverage = 'partial'; warn('sitemap queue limit reached'); break; }
-        sitemapQueue.push({ url: entry.url, depth: entry.depth - rootDepth, parent: fallbackUrl.href });
+        sitemapQueue.push({ url: entry.url, depth: entry.depth - rootDepth, parent: fallbackRoot });
         queuedSitemaps.add(entry.url.href);
       }
       if (retried.length) continue;

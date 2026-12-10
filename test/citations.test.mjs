@@ -144,6 +144,15 @@ test('meta charset prescan ignores lookalike attributes and honors http-equiv', 
   }
 });
 
+test('meta examples inside quoted attribute values do not set the encoding', async t => {
+  const body = `<div title='<meta charset="windows-1252">'></div><h2 id="café">Guide</h2>`;
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'utf8'),
+    {headers: {'content-type': 'text/html'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+});
+
 test('oversized anchor IDs are skipped before consuming the per-page cap', async t => {
   const oversized='x'.repeat(3000);
   t.mock.method(globalThis,'fetch',async()=>new Response(

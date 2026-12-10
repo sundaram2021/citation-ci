@@ -72,12 +72,8 @@ function detectCharset(bytes: Buffer) {
 }
 
 function metaCharset(head: string) {
-  for (const tag of head.match(/<meta\b[^>]*>/gi) ?? []) {
-    const attrs = new Map<string, string>();
-    for (const match of tag.slice(5).matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>=]+)))?/g)) {
-      const name = match[1].toLowerCase();
-      if (!attrs.has(name)) attrs.set(name, (match[2] ?? match[3] ?? match[4] ?? '').trim());
-    }
+  for (const { name, attrs } of htmlTags(head)) {
+    if (name !== 'meta') continue;
     const declared = attrs.get('charset');
     if (declared) return declared;
     if (attrs.get('http-equiv')?.toLowerCase() === 'content-type') {
@@ -86,6 +82,59 @@ function metaCharset(head: string) {
     }
   }
   return undefined;
+}
+
+// Scans real start tags only: quoted attribute values and raw-text elements cannot yield meta declarations.
+function* htmlTags(html: string) {
+  const lower = html.toLowerCase();
+  let i = html.indexOf('<');
+  while (i >= 0) {
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      i = html.indexOf('<', end < 0 ? html.length : end + 3);
+      continue;
+    }
+    if (html[i + 1] === '!' || html[i + 1] === '?') {
+      const end = html.indexOf('>', i);
+      i = html.indexOf('<', end < 0 ? html.length : end + 1);
+      continue;
+    }
+    const name = /^<([a-zA-Z][^\s/>]*)/.exec(html.slice(i, i + 64))?.[1]?.toLowerCase();
+    if (!name) { i = html.indexOf('<', i + 1); continue; }
+    const attrs = new Map<string, string>();
+    let j = i + 1 + name.length;
+    for (;;) {
+      while (j < html.length && /\s/.test(html[j])) j++;
+      if (j >= html.length) break;
+      if (html[j] === '>') { j++; break; }
+      if (html[j] === '/') { j++; continue; }
+      const attr = /^[^\s=/>]+/.exec(html.slice(j))?.[0];
+      if (!attr) { j++; continue; }
+      j += attr.length;
+      while (j < html.length && /\s/.test(html[j])) j++;
+      let value = '';
+      if (html[j] === '=') {
+        j++;
+        while (j < html.length && /\s/.test(html[j])) j++;
+        const quote = html[j];
+        if (quote === '"' || quote === "'") {
+          const end = html.indexOf(quote, j + 1);
+          value = html.slice(j + 1, end < 0 ? html.length : end);
+          j = end < 0 ? html.length : end + 1;
+        } else {
+          value = /^[^\s>]*/.exec(html.slice(j))![0];
+          j += value.length;
+        }
+      }
+      if (!attrs.has(attr.toLowerCase())) attrs.set(attr.toLowerCase(), value.trim());
+    }
+    if (['script', 'style', 'template', 'textarea', 'title'].includes(name)) {
+      const close = lower.indexOf('</' + name, j);
+      j = close < 0 ? html.length : close;
+    }
+    yield { name, attrs };
+    i = html.indexOf('<', j);
+  }
 }
 
 function encodableAnchorId(id: string) {

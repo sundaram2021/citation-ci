@@ -837,6 +837,35 @@ test('redirect aliases cannot crowd distinct sitemaps out of the queue', async (
   assert.equal(found.coverage,'complete');
 });
 
+test('a redirected fallback sitemap still retries its depth-skipped children', async () => {
+  const found=await discoverSitemap(origin,{...defaults,maxDepth:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /index.xml');
+    if(url.pathname==='/index.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/sitemap.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/sitemap.xml') return response('',301,{location:'/sitemap-index.xml'});
+    if(url.pathname==='/sitemap-index.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/child.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/child.xml') return response('<urlset><url><loc>https://docs.example/deep</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/deep']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/nesting depth limit/);
+});
+
+test('a trailing redirect alias does not make complete coverage partial', async () => {
+  const found=await discoverSitemap(origin,{...defaults,maxDocuments:2},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /target.xml\nSitemap: /real.xml\nSitemap: /alias.xml\n');
+    if(url.pathname==='/target.xml') return response('<urlset><url><loc>https://docs.example/page</loc></url></urlset>');
+    if(url.pathname==='/real.xml') return response('<urlset><url><loc>https://docs.example/a</loc></url></urlset>');
+    if(url.pathname==='/alias.xml') return response('',301,{location:'/target.xml'});
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname).sort(),['/a','/page']);
+  assert.equal(found.sitemapDocuments,2);
+  assert.equal(found.coverage,'complete');
+});
+
 test('does not retry sitemaps that are not descendants of the root sitemap', async () => {
   const calls=[];
   await assert.rejects(discoverSitemap(origin,{...defaults,maxDepth:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
