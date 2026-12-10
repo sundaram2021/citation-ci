@@ -235,9 +235,11 @@ export async function readInventoryJson(site: URL, file: string) {
   return { inventory, citations: inventoryCitations(inventory, site) };
 }
 
-export async function writeInventoryJson(file: string, inventory: JsonInventory) {
+export async function writeInventoryJson(file: string, inventory: JsonInventory, site: URL) {
   const body = serializeInventory(inventory);
   if (Buffer.byteLength(body) > MAX_INVENTORY_BYTES) throw new Error(`Citation inventory exceeds ${MAX_INVENTORY_BYTES} bytes`);
+  // Never replace a readable inventory with data that the reader would reject.
+  parseInventoryJson(body, site);
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
     await writeFile(temporary, body, { encoding: 'utf8', flag: 'wx' });
@@ -253,6 +255,8 @@ export function mergeInventory(existing: JsonInventory | undefined, site: URL, u
   for (const item of existing?.targets ?? []) targets.set(item.url, { ...item, references: [...item.references] });
   const stats: MergeStats = { newTargets: 0, existingTargets: 0, verifiedReferences: 0, retainedReferences: 0 };
   const verified = new Set<string>();
+  // A single source line can reference several targets; verification is tracked per target.
+  const identityOf = (url: string, ref: JsonReference) => url + '\n' + ref.repository + '\n' + ref.path + '\n' + (ref.line ?? '');
 
   const ensure = (url: string) => {
     let item = targets.get(url);
@@ -274,8 +278,8 @@ export function mergeInventory(existing: JsonInventory | undefined, site: URL, u
     const byIdentity = new Map(item.references.map(ref => [ref.repository + '\n' + ref.path + '\n' + (ref.line ?? ''), ref]));
     for (const ref of references) {
       const identity = ref.repository + '\n' + ref.path + '\n' + (ref.line ?? '');
-      if (verified.has(identity)) continue;
-      verified.add(identity);
+      if (verified.has(identityOf(url, ref))) continue;
+      verified.add(identityOf(url, ref));
       stats.verifiedReferences++;
       byIdentity.set(identity, ref);
     }
@@ -287,7 +291,7 @@ export function mergeInventory(existing: JsonInventory | undefined, site: URL, u
   }
   stats.existingTargets = targets.size - stats.newTargets;
   for (const item of targets.values())
-    stats.retainedReferences += item.references.filter(ref => !verified.has(ref.repository + '\n' + ref.path + '\n' + (ref.line ?? ''))).length;
+    stats.retainedReferences += item.references.filter(ref => !verified.has(identityOf(item.url, ref))).length;
   const inventory: JsonInventory = {
     schemaVersion: INVENTORY_SCHEMA_VERSION,
     productionOrigin: site.href,

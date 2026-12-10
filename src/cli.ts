@@ -188,7 +188,7 @@ async function main() {
     if (isSensitiveTarget(url)) sensitiveTargets.add(relativeTarget(url));
     else productionTargets.add(relativeTarget(url));
   };
-  if (autoDiscovery) for (const citation of citations) recordProductionTarget(citation.url);
+  for (const citation of citations) recordProductionTarget(citation.url);
   let externalDiscovery: Awaited<ReturnType<typeof discoverExternal>> | undefined;
   let externalReferences = new Map<string, JsonReference[]>();
   const externalWarnings: string[] = [];
@@ -232,6 +232,19 @@ async function main() {
   let inspectedComparisonGroups = 0;
   if (preview) {
   const previewSite = preview;
+  if (autoDiscovery) {
+    // External anchors outside the configured discovery mode have no baseline yet; inspect them directly.
+    const missingBaselines = citations.filter(citation => externalReferences.has(relativeTarget(citation.url)) &&
+      !autoDiscovery!.baseline.has(citation.url.href));
+    const pendingBaselines = missingBaselines.values();
+    async function baselineWorker() {
+      for (const citation of pendingBaselines) {
+        const [finding] = await inspectDocument([citation.url], production, policy);
+        autoDiscovery!.baseline.set(citation.url.href, finding);
+      }
+    }
+    await Promise.all(Array.from({length: Math.min(concurrency, missingBaselines.length)}, baselineWorker));
+  }
   const documents = new Map<string, number[]>();
   for (const [index, citation] of citations.entries()) {
     const key = citation.url.href.split('#', 1)[0];
@@ -245,11 +258,8 @@ async function main() {
       const urls = indexes.map(i => citations[i].url);
       // A policy-blocked baseline was never compared, so it must not report comparison-complete.
       const baselineFinding = (index: number) => autoDiscovery?.baseline.get(citations[index].url.href);
-      // Targets found only through external references were not part of production discovery.
-      const directBaseline = !autoDiscovery ||
-        indexes.every(i => !baselineFinding(i) && externalReferences.has(relativeTarget(citations[i].url)));
       // A policy-blocked or missing baseline was never compared, so it must not report comparison-complete.
-      const missingProductionBaselines = Boolean(autoDiscovery && !directBaseline &&
+      const missingProductionBaselines = Boolean(autoDiscovery &&
         indexes.every(i => !baselineFinding(i) || baselineFinding(i)?.detail === BLOCKED_DETAIL));
       let previewFindings: Promise<Finding[]>;
       if (missingProductionBaselines) {
@@ -262,7 +272,7 @@ async function main() {
         previewFindings = inspectDocument(urls, previewSite, previewPolicy);
       }
       const [live, next] = await Promise.all([
-        !directBaseline ? Promise.resolve(indexes.map(i => baselineFinding(i) ??
+        autoDiscovery ? Promise.resolve(indexes.map(i => baselineFinding(i) ??
           { state: 'unknown' as const, detail: 'missing production discovery baseline' })) : inspectDocument(urls, production, policy),
         previewFindings
       ]);
@@ -284,7 +294,8 @@ async function main() {
   const externalSummary = externalDiscovery ? `; external github: ${externalDiscovery.stats.references} verified references in ${externalDiscovery.stats.files} files across ${externalDiscovery.stats.repositories} repositories (${externalDiscovery.coverage} coverage)` : '';
   const summary = (preview ? rows.length + ' checked, ' + regressions + ' new regression' + (regressions === 1 ? '' : 's') + ', ' + unknown + ' inconclusive' +
     (autoDiscovery ? `; ${autoDiscovery.method} discovery: ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors (${autoDiscovery.coverage})` : '') :
-    citations.length + ' targets inventoried' + (autoDiscovery ? `; ${autoDiscovery.method} discovery (${autoDiscovery.coverage})` : '')) + externalSummary;
+    citations.filter(citation => !isSensitiveTarget(citation.url)).length + ' targets inventoried' +
+    (autoDiscovery ? `; ${autoDiscovery.method} discovery (${autoDiscovery.coverage})` : '')) + externalSummary;
   const lines = rows.map(row => ('[' + row.verdict + ']' + '  ' + row.path + '  | live: ' + row.production +
     '  | preview: ' + row.preview + '  | citations: ' + row.count + ' ' + row.engines.join(', ') +
     (row.sources?.length ? ' | references: ' + row.sources.length + ' | published in: ' + row.sources[0].permalink : '')).trimEnd().replace(/[\u0000-\u001f\u007f]/g, ' '));
@@ -355,12 +366,12 @@ async function main() {
     const references = new Map<string, JsonReference[]>();
     for (const [target, items] of externalReferences) if (!sensitiveTargets.has(target)) references.set(target, items);
     const { inventory, stats } = mergeInventory(existing, production, {
-      ...(autoDiscovery ? { production: { method: autoDiscovery.method, coverage: autoDiscovery.coverage } } : {}),
+      production: { method: autoDiscovery?.method ?? (values.file ? 'file' : 'source'), coverage: autoDiscovery?.coverage ?? 'complete' },
       ...(externalDiscovery && externalDiscovery.stats.references > 0 ?
         { github: { coverage: externalDiscovery.coverage, verifiedAt: new Date().toISOString(), scopes: externalDiscovery.scopes } } : {}),
       references, productionTargets
     });
-    await writeInventoryJson(values.output, inventory);
+    await writeInventoryJson(values.output, inventory, production);
     console.error(`Citation inventory: ${values.output} (${stats.newTargets} new targets, ${stats.existingTargets} retained targets, ${stats.verifiedReferences} verified references, ${stats.retainedReferences} retained references)`);
   }
   const discoveryComplete = !autoDiscovery || autoDiscovery.coverage === 'complete';

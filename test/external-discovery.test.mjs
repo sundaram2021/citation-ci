@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {parseInventoryJson} from '../src/inventory-json.ts';
@@ -19,7 +19,7 @@ async function startProduction() {
       response.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/guide</loc></url></urlset>`);
       return;
     }
-    if (path === '/guide') { response.writeHead(200, {'content-type': 'text/html'}); response.end('<h2 id="keys">Keys</h2>'); return; }
+    if (path === '/guide') { response.writeHead(200, {'content-type': 'text/html'}); response.end('<h2 id="keys">Keys</h2><span id="legacy">Legacy</span>'); return; }
     if (path === '/extra') { response.writeHead(200, {'content-type': 'text/html'}); response.end('<p>Extra</p>'); return; }
     response.writeHead(404, {'content-type': 'text/html'}); response.end('missing');
   });
@@ -33,6 +33,7 @@ function transport(origin, {items} = {}) {
     `[Keys](${origin}/guide#keys)`,
     `[Keys again](${origin}/guide#keys)`,
     `[Extra](${origin}/extra)`,
+    `[Legacy](${origin}/guide#legacy)`,
     `[Secret](${origin}/auth?token=hidden)`,
     '[Foreign](https://other.test/nope)'
   ].join('\n');
@@ -91,27 +92,30 @@ test('discovers verified references, reports them, and writes a mergeable invent
   const result = await run(dir, transport(production.origin), production.origin, ['--output', inventoryFile, '--json']);
   assert.equal(result.status, 1, result.stderr);
   const report = JSON.parse(result.stdout);
-  assert.match(report.summary, /external github: 4 verified references in 1 files across 1 repositories/);
+  assert.match(report.summary, /external github: 5 verified references in 1 files across 1 repositories/);
   const guide = report.rows.find(row => row.path === '/guide#keys');
   assert.equal(guide.verdict, 'regression');
   assert.equal(guide.sources[0].permalink, `https://github.com/acme/docs/blob/${commit}/README.md#L1`);
   const extra = report.rows.find(row => row.path === '/extra');
   assert.equal(extra.verdict, 'pass');
   assert.equal(extra.sources.length, 1);
+  const legacy = report.rows.find(row => row.path === '/guide#legacy');
+  assert.equal(legacy.verdict, 'regression');
+  assert.equal(legacy.production, 'HTTP 200');
   assert.ok(report.rows.every(row => !row.path.includes('hidden')));
   assert.doesNotMatch(result.stdout + result.stderr, /hidden/);
 
   const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
   assert.deepEqual(inventory.discovery.github.scopes, ['org:acme']);
   assert.equal(inventory.discovery.github.coverage, 'complete');
-  assert.deepEqual(inventory.targets.map(target => target.url), ['/extra', '/guide', '/guide#keys']);
+  assert.deepEqual(inventory.targets.map(target => target.url), ['/extra', '/guide', '/guide#keys', '/guide#legacy']);
   const refs = inventory.targets[2].references;
   assert.equal(refs.length, 2);
   assert.ok(refs.every(ref => ref.permalink.startsWith(`https://github.com/acme/docs/blob/${commit}/README.md#L`)));
   assert.deepEqual(inventory.targets[2].discoverySources, ['github', 'sitemap']);
 
   const summary = await readFile(join(dir, 'summary'), 'utf8');
-  assert.match(summary, /External: github org:acme, 4 verified references/);
+  assert.match(summary, /External: github org:acme, 5 verified references/);
   assert.ok(summary.includes(`<a href="https://github.com/acme/docs/blob/${commit}/README.md#L1"`));
   assert.match(await readFile(join(dir, 'comment'), 'utf8'), /"permalink":"https:\/\/github.com\/acme\/docs\/blob\//);
   assert.doesNotMatch(await readFile(join(dir, 'comment'), 'utf8'), /hidden/);
@@ -169,6 +173,22 @@ test('validates external discovery flags', async () => {
     assert.equal(result.status, 2, result.stderr);
     assert.match(result.stderr, message);
   }
+});
+
+test('generation from a file records its targets in the inventory', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-file-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const citations = join(dir, 'citations.txt');
+  await writeFile(citations, 'https://docs.test/guide#keys\nhttps://docs.test/secret?token=hidden\n');
+  const inventoryFile = join(dir, 'inventory.json');
+  const result = await spawnCli(['src/cli.ts', '--production', 'https://docs.test', '--file', citations,
+    '--output', inventoryFile, '--json'], {...process.env});
+  assert.equal(result.status, 0, result.stderr);
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL('https://docs.test'));
+  assert.deepEqual(inventory.targets.map(target => target.url), ['/guide#keys']);
+  assert.deepEqual(inventory.targets[0].discoverySources, ['file']);
+  assert.deepEqual(inventory.discovery.production, {method: 'file', coverage: 'complete'});
+  assert.match(JSON.parse(result.stdout).summary, /1 targets inventoried/);
 });
 
 test('refresh workflow example never pushes to a protected branch directly', async () => {

@@ -86,6 +86,30 @@ test('merges conservatively, retaining old references and targets', () => {
   assert.deepEqual(stats, {newTargets: 2, existingTargets: 2, verifiedReferences: 2, retainedReferences: 1});
 });
 
+test('tracks verification per target when one source line references several targets', () => {
+  const shared = reference('shared.md', 7);
+  const {inventory, stats} = mergeInventory(undefined, site, {
+    references: new Map([['/a', [shared]], ['/b', [shared]]]),
+    productionTargets: new Set(),
+    now
+  });
+  assert.deepEqual(inventory.targets.map(target => target.url), ['/a', '/b']);
+  assert.ok(inventory.targets.every(target => target.references.length === 1));
+  assert.deepEqual(stats, {newTargets: 2, existingTargets: 0, verifiedReferences: 2, retainedReferences: 0});
+});
+
+test('refuses to replace a readable inventory with one that fails reader limits', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'inventory-json-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const file = join(dir, 'inventory.json');
+  const references = Array.from({length: 101}, (_, index) => reference('a.md', index + 1));
+  const {inventory} = mergeInventory(undefined, site, {
+    references: new Map([['/a', references]]), productionTargets: new Set(), now
+  });
+  await assert.rejects(writeInventoryJson(file, inventory, site), /at most 100/);
+  await assert.rejects(stat(file), /ENOENT/);
+});
+
 test('detects sensitive query parameters and preserves valid relative targets', () => {
   assert.equal(isSensitiveTarget(new URL('https://docs.test/x?access_token=a')), true);
   assert.equal(isSensitiveTarget(new URL('https://docs.test/x?code=1')), true);
@@ -105,7 +129,7 @@ test('writes atomically, reads back, and delegates JSON loading through the inve
     productionTargets: new Set(),
     now
   });
-  await writeInventoryJson(file, inventory);
+  await writeInventoryJson(file, inventory, site);
   assert.equal((await stat(file)).mode & 0o777, 0o644);
   assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), inventory);
   const loaded = await readInventoryJson(site, file);
