@@ -1,6 +1,6 @@
 # Citation CI
 
-Citation CI catches broken doc links, redirects that lose the destination, and missing anchors on preview deployments before you merge. It compares production with a preview using published GitHub Markdown or MDX links, CSV or TXT inventories, or automatically discovered sitemap pages and static HTML anchors. For links discovered in a guide, the report points to the source file and line.
+Citation CI catches broken doc links, redirects that lose the destination, and missing anchors on preview deployments before you merge. It compares production with a preview using published GitHub Markdown or MDX links, CSV, TXT or versioned JSON inventories, automatically discovered sitemap pages and static HTML anchors, or verified external references from GitHub code search. For links discovered in a guide, the report points to the source file and line.
 
 ## Automatically discover documentation pages
 
@@ -54,6 +54,74 @@ A deterministic local fixture used connected 100- and 1,000-page graphs, three a
 | 1,001 | Sitemap | 1,001 | 3,003 | 4,004 | 1,003 / 1,001 | 1,439 ms | 198,868 KiB |
 
 Request counts include sitemap/robots requests. Crawl mode made one production request per discovered page plus `robots.txt`; no successfully inspected production page was fetched twice. The single-run measurements used Node v26.13.0 and sampled the CLI process RSS every 10 ms. They are fixture results, not performance guarantees.
+
+## Discover external citations on GitHub
+
+Production discovery finds pages that exist; it does not find who links to them. Add `--external-discovery github` to search a GitHub organization or repository for Markdown and MDX files that link to the production origin, verify every link against the file content at a resolved commit, and store the result in a versioned JSON inventory:
+
+```sh
+GH_SOURCE_TOKEN=... npm run discover -- --production https://docs.example.com \
+  --auto-discover --external-discovery github --github-org example \
+  --output citation-inventory.json
+
+npm run check -- --production https://docs.example.com --preview https://preview.example.com \
+  --file citation-inventory.json
+```
+
+Generation runs without a preview. Add `--preview` to generate and compare in one pass; targets found only through external references are inspected on production and preview instead of being reported inconclusive. The Action exposes the same mode:
+
+```yaml
+- uses: sundaram2021/citation-ci@v1
+  with:
+    production: https://docs.example.com
+    preview: ${{ env.PREVIEW_URL }}
+    auto-discover: 'true'
+    external-discovery: github
+    github-org: example
+    source-token: ${{ secrets.CITATION_SEARCH_TOKEN }}
+    inventory-output: citation-inventory.json
+```
+
+### How search and verification work
+
+GitHub code search cannot match a full URL: punctuation is ignored, so querying `"https://docs.example.com/guide"` returns no reliable results. Citation CI instead searches for the hostname phrase, for example `"docs.example.com" in:file org:example`, then fetches each candidate file through the contents API at the repository's resolved `HEAD` commit and parses it with the same Markdown/MDX parser used for `--source-repo`. Only absolute links whose origin exactly equals the production origin are recorded; relative links, protocol-relative links, and foreign origins are ignored. Each reference carries the repository, commit, path, line, an immutable `github.com/{owner}/{repo}/blob/{commit}/{path}#L{line}` permalink, and a verification timestamp. Search indexes the default branch only and files below 384 KiB, so the inventory is a bounded sample of default-branch references, not an exhaustive index of every fork, branch, or private repository.
+
+Scopes are required: use `--github-org OWNER` or `--github-repo OWNER/REPO`, or both. `--github-max-results` caps considered search files (default 200, maximum 1,000) and `--github-max-requests` caps all GitHub API requests in the run (default 50, maximum 2,000). Authentication reuses `GH_SOURCE_TOKEN`; code search requires an authenticated token with access to the searched repositories. A 401 fails the run unless a previous inventory is being refreshed. Rate-limit responses are retried once inside the `Retry-After` window; remaining failures and exhausted budgets mark coverage `partial` and keep every reference verified so far. Search results, file sizes (1 MiB per file, 16 MiB per run), parsed references (5,000), warnings (50), and the overall deadline are bounded.
+
+### Inventory format and refresh
+
+The inventory is deterministic JSON with `schemaVersion: 1`, the production origin, `generatedAt`, `discovery` metadata (production method/coverage and GitHub coverage/scopes/verification time), and `targets` sorted by origin-relative URL. Each target lists how it was discovered (`sitemap`, `crawl`, `github`, ...) and its verified references. Targets are stored as origin-relative paths so a copied inventory cannot silently redirect checks to another host. Query parameters are preserved, but targets with credential-like parameter names (`token`, `access_token`, `code`, `session`, ...) are excluded with a warning and never written to the file.
+
+A refresh merges conservatively into the existing file: targets and references that are no longer found are retained, retained references keep their original verification time, and a new reference replaces an older one only for the same repository, path, and line. Re-running the command with the same `--output` performs this refresh; writes go to a temporary file and are renamed atomically, so an interrupted run cannot leave a truncated inventory. Files larger than 16 MiB, more than 10,000 targets, or more than 20,000 references are rejected.
+
+A JSON inventory can also be read directly with `--file citation-inventory.json`; the `file` input accepts CSV, TXT, or JSON.
+
+### Scheduled refresh workflow
+
+[The refresh workflow](examples/workflows/refresh-inventory.yml) runs weekly and on demand, regenerates the inventory from production discovery and GitHub search, and opens or updates a pull request instead of pushing to a protected branch. It needs `contents: write` and `pull-requests: write`, a `DOCS_PRODUCTION_ORIGIN` variable, a `CITATION_GITHUB_ORG` variable, and a `CITATION_SEARCH_TOKEN` secret. The PR workflow stays unchanged; reviews still see reference links in the job summary and PR comment.
+
+### Security notes
+
+The inventory stores only origin-relative targets, commit-pinned permalinks, and timestamps. Sensitive query parameters are excluded from the file, and reported findings redact the query string for sensitive targets. The GitHub token is read from `GH_SOURCE_TOKEN` and never written to reports or the inventory. External content is treated as untrusted text: it is parsed, not executed, links must match the production origin exactly, and every rendered reference is escaped and bounded (three links per finding in comments and summaries). The Action requires an explicit `external-discovery: github`; GitHub inputs are rejected when external discovery is disabled.
+
+### External discovery benchmark
+
+`node scripts/benchmark.mjs` measures the discovery and inventory paths with a mocked transport, so it needs no network or credentials. On this machine (Node v22, single run):
+
+| Scenario | Time | Details |
+| --- | ---: | --- |
+| GitHub discovery, 100 files × 4 links | 233 ms | 400 references |
+| GitHub discovery, 1,000 files × 2 links | 504 ms | 2,000 references |
+| GitHub discovery, 100 files with one duplicate link | 40 ms | 100 unique references |
+| Inventory merge, 10,000 targets × 2 references | 95 ms | 8.5 MiB |
+| Inventory parse, 10,000 targets | 225 ms | 10,000 targets |
+| Inventory atomic write, 10,000 targets | 45 ms | temporary file + rename |
+
+These are local fixture measurements, not guarantees; real runs are dominated by GitHub's search and contents API latency and rate limits.
+
+### Live verification
+
+A live run against the public `github` organization searched for `"docs.github.com" in:file org:github` with `--github-max-results 8` and `--github-max-requests 12`. It considered 8 files in 3 repositories, verified 16 references across 15 targets, and marked coverage `partial` because search matched 16,304 files. One verified reference, [github/docs README line 3 at commit `4a89dab`](https://github.com/github/docs/blob/4a89dab00fc8bd801f1bf08fda8dc19756159248/README.md#L3), returned HTTP 200. The live run used a real token and was not part of CI.
 
 ## Run against an existing preview
 

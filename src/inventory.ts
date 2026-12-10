@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { parse } from 'csv-parse/sync';
 import type { Citation } from './check.ts';
+import { readInventoryJson } from './inventory-json.ts';
+import type { JsonInventory } from './inventory-json.ts';
 
 function sourceLabel(label: string, site: URL) {
   let url: URL;
@@ -21,6 +23,16 @@ function sourceLabel(label: string, site: URL) {
 }
 
 export async function inventory(site: URL, file: string): Promise<Citation[]> {
+  return (await loadInventory(site, file)).citations;
+}
+
+export type LoadedInventory = { citations: Citation[]; json?: JsonInventory };
+
+export async function loadInventory(site: URL, file: string): Promise<LoadedInventory> {
+  if (file.toLowerCase().endsWith('.json')) {
+    const loaded = await readInventoryJson(site, file);
+    return { citations: loaded.citations, json: loaded.inventory };
+  }
   const entries = new Map<string, Citation>();
   function add(raw: string, engine = '', count = 1) {
     let url: URL;
@@ -66,5 +78,5 @@ export async function inventory(site: URL, file: string): Promise<Citation[]> {
     }
   }
   if (!entries.size) throw new Error('No citations matched the production origin');
-  return [...entries.values()].sort((a, b) => b.count - a.count || a.url.href.localeCompare(b.url.href));
+  return { citations: [...entries.values()].sort((a, b) => b.count - a.count || a.url.href.localeCompare(b.url.href)) };
 }
