@@ -153,6 +153,16 @@ test('meta-declared UTF-16 labels are treated as UTF-8', async t => {
   assert.deepEqual([...sink], ['café']);
 });
 
+test('self-closing scripts and namespaced headings keep XHTML anchors', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><head><script src="a.js"/></head>' +
+    '<body><xhtml:h2 id="ns">Title</xhtml:h2><h3 id="after">Next</h3></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['ns', 'after']);
+});
+
 test('self-closing XHTML headings do not absorb sibling IDs', async t => {
   const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="title"/><p id="body">Text</p></body></html>';
   t.mock.method(globalThis, 'fetch', async () => new Response(body,

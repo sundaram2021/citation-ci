@@ -17,6 +17,8 @@ export function site(value: string): URL {
   return url;
 }
 
+const localName = (name: string) => name.slice(name.lastIndexOf(':') + 1);
+
 const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr']);
 
@@ -27,7 +29,7 @@ function xmlAnchorIds(html: string, mode: 'headings' | 'all') {
   let headingDepth = 0;
   for (const tag of htmlTags(html)) {
     if (tag.closing) {
-      const index = open.lastIndexOf(tag.name);
+      const index = open.lastIndexOf(localName(tag.name));
       if (index < 0) continue;
       while (open.length > index) {
         const name = open.pop()!;
@@ -35,15 +37,16 @@ function xmlAnchorIds(html: string, mode: 'headings' | 'all') {
       }
       continue;
     }
-    const heading = /^h[1-6]$/.test(tag.name);
+    const local = localName(tag.name);
+    const heading = /^h[1-6]$/.test(local);
     const id = tag.attrs.get('id');
     if (id && (mode === 'all' || heading || headingDepth > 0)) ids.add(id);
-    if (mode === 'all' && tag.name === 'a') {
+    if (mode === 'all' && local === 'a') {
       const name = tag.attrs.get('name');
       if (name) ids.add(name);
     }
-    if (!tag.selfClosing && !VOID_ELEMENTS.has(tag.name)) {
-      open.push(tag.name);
+    if (!tag.selfClosing && !VOID_ELEMENTS.has(local)) {
+      open.push(local);
       if (heading) headingDepth++;
     }
   }
@@ -175,8 +178,8 @@ function* htmlTags(html: string): Generator<HtmlTag> {
       if (!attrs.has(attr.toLowerCase())) attrs.set(attr.toLowerCase(), value);
     }
     const selfClosing = /\/\s*>$/.test(html.slice(i, j));
-    if (['script', 'style', 'template', 'textarea', 'title'].includes(name)) {
-      const close = lower.indexOf('</' + name, j);
+    if (!selfClosing && ['script', 'style', 'template', 'textarea', 'title'].includes(localName(name))) {
+      const close = lower.indexOf('</' + localName(name), j);
       j = close < 0 ? html.length : close;
     }
     yield { name, attrs, closing: false, selfClosing };
