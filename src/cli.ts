@@ -106,6 +106,8 @@ async function main() {
   const comparisonPolicy = strictTop ? { ...policy, verifyTopAnchor: true } : policy;
   let citations = loaded ? loaded.citations : values['source-repo'] ?
     await discover(production, values['source-repo'], values['source-path']) : [];
+  const loadedSources = new Map<string, string[]>();
+  for (const item of loaded?.json?.targets ?? []) loadedSources.set(item.url, item.discoverySources);
   let autoDiscovery: (SitemapResult & { method: 'sitemap' | 'crawl' | 'combined'; fallbackReason?: string; robotsBlocked: number }) | undefined;
   const includePaths = values['include-path'] ?? [];
   const excludePaths = values['exclude-path'] ?? [];
@@ -199,7 +201,8 @@ async function main() {
     if (isSensitiveTarget(url)) sensitiveTargets.add(relativeTarget(url));
     else productionTargets.add(relativeTarget(url));
   };
-  for (const citation of citations) recordProductionTarget(citation.url);
+  for (const citation of citations)
+    if (!loadedSources.has(relativeTarget(citation.url))) recordProductionTarget(citation.url);
   // The destination inventory is always merged, even when --file supplies the incoming targets.
   let existingInventory: JsonInventory | undefined;
   if (values.output) {
@@ -212,6 +215,9 @@ async function main() {
   const githubScopes = [...(values['github-org'] ? [`org:${values['github-org']}`] : []),
     ...(values['github-repo'] ? [`repo:${values['github-repo']}`] : [])];
   let filteredExternal = 0;
+  let robotsFiltered = 0;
+  const externalRobotsPolicy = autoDiscovery?.robots.state === 'available' && autoDiscovery.robots.text !== undefined ?
+    parseRobots(autoDiscovery.robots.text, undefined, discoveryDeadline) : undefined;
   if (external) {
     try {
       externalDiscovery = await discoverExternal(production, {
@@ -243,6 +249,12 @@ async function main() {
         filteredExternal++;
         continue;
       }
+      if (autoDiscovery) {
+        // Robots-disallowed external targets are never saved or fetched; unreadable robots fails closed.
+        const allowed = autoDiscovery.robots.state === 'missing' ? true :
+          Boolean(externalRobotsPolicy) && robotsAllows(url, externalRobotsPolicy!, discoveryDeadline) === true;
+        if (!allowed) { robotsFiltered++; continue; }
+      }
       const list = byUrl.get(href);
       if (list) {
         for (const citation of list) {
@@ -262,6 +274,7 @@ async function main() {
     }
   }
   if (filteredExternal) externalWarnings.push(`${filteredExternal} external target(s) outside the configured include/exclude paths were ignored`);
+  if (robotsFiltered) externalWarnings.push(`${robotsFiltered} external target(s) disallowed by robots.txt were ignored`);
   if (sensitiveTargets.size) externalWarnings.push(`${sensitiveTargets.size} target(s) with sensitive query parameters were excluded from the inventory`);
   // A refresh must still compare retained inventory targets that current discovery no longer finds.
   if (preview && existingInventory) {
@@ -467,9 +480,14 @@ async function main() {
         ...(source.line ? { line: source.line } : {}), permalink: source.permalink, verifiedAt: source.verifiedAt ?? now
       }));
       if (items.length) {
+        // Distinct URLs can share a relativeTarget (for example /guide and /guide#); merge their sources.
+        const key = relativeTarget(citation.url);
+        const merged = references.get(key) ?? [];
+        const known = new Set(merged.map(item => item.permalink));
+        for (const item of items) if (!known.has(item.permalink)) merged.push(item);
         // The inventory schema bounds references per target; keep the deterministic first 100.
-        if (items.length > 100) truncatedReferences++;
-        references.set(relativeTarget(citation.url), items.slice(0, 100));
+        if (merged.length > 100) truncatedReferences++;
+        references.set(key, merged.slice(0, 100));
       }
     }
     if (truncatedReferences) {
@@ -482,6 +500,7 @@ async function main() {
       savedProduction ? { method: savedProduction.method,
         coverage: savedProduction.coverage === 'partial' || existingInventory?.discovery.production?.coverage === 'partial' ?
           'partial' as const : savedProduction.coverage } :
+      existingInventory?.discovery.production ? existingInventory.discovery.production :
       { method: values.file ? 'file' : 'source', coverage: 'complete' as const };
     const savedGithub = loadedDiscovery?.github;
     const githubUpdate = externalDiscovery ? { coverage: externalDiscovery.coverage,
@@ -493,8 +512,14 @@ async function main() {
     const { inventory, stats } = mergeInventory(existingInventory, production, {
       production: productionUpdate,
       ...(githubUpdate ? { github: githubUpdate } : {}),
-      references, productionTargets
+      references, productionTargets,
+      ...(loadedSources.size ? { sources: loadedSources } : {})
     });
+    if (stats.truncatedReferences) {
+      externalWarnings.push(`${stats.truncatedReferences} target(s) exceeded 100 stored references after merging`);
+      if (externalDiscovery) externalDiscovery.coverage = 'partial';
+      else if (autoDiscovery) autoDiscovery.coverage = 'partial';
+    }
     await writeInventoryJson(values.output, inventory, production);
     console.error(`Citation inventory: ${values.output} (${stats.newTargets} new targets, ${stats.existingTargets} retained targets, ${stats.verifiedReferences} verified references, ${stats.retainedReferences} retained references)`);
   }

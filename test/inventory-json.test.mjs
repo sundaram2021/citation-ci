@@ -90,6 +90,26 @@ test('caps references per target when merging', async t => {
   assert.equal((await readInventoryJson(site, file)).inventory.targets[0].references.length, 100);
 });
 
+test('reports truncation when retained and new references exceed the per-target cap', () => {
+  const existing = {schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: now, discovery: {},
+    targets: [{url: '/a', discoverySources: ['file'],
+      references: Array.from({length: 100}, (_, index) => reference('a.md', index + 1))}]};
+  const {inventory, stats} = mergeInventory(existing, site, {
+    references: new Map([['/a', [reference('new.md', 1)]]]), productionTargets: new Set(), now
+  });
+  assert.equal(stats.truncatedReferences, 1);
+  assert.equal(inventory.targets[0].references.length, 100);
+});
+
+test('carries saved discovery sources for loaded targets', () => {
+  const {inventory} = mergeInventory(undefined, site, {
+    production: {method: 'sitemap', coverage: 'complete'},
+    sources: new Map([['/guide', ['github']]]),
+    references: new Map(), productionTargets: new Set(), now
+  });
+  assert.deepEqual(inventory.targets[0].discoverySources, ['github']);
+});
+
 test('drops sensitive targets from an existing inventory when merging', () => {
   const existing = {schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: now, discovery: {},
     targets: [{url: '/legacy?token=x', discoverySources: ['file'], references: []}]};
@@ -122,7 +142,7 @@ test('merges conservatively, retaining old references and targets', () => {
   assert.deepEqual(inventory.discovery, {production: {method: 'crawl', coverage: 'partial'},
     github: {coverage: 'partial', verifiedAt: '2026-12-11T00:00:00Z', scopes: ['org:acme', 'repo:acme/docs']}});
   assert.equal(inventory.generatedAt, now);
-  assert.deepEqual(stats, {newTargets: 2, existingTargets: 2, verifiedReferences: 2, retainedReferences: 1});
+  assert.deepEqual(stats, {newTargets: 2, existingTargets: 2, verifiedReferences: 2, retainedReferences: 1, truncatedReferences: 0});
 });
 
 test('tracks verification per target when one source line references several targets', () => {
@@ -134,7 +154,7 @@ test('tracks verification per target when one source line references several tar
   });
   assert.deepEqual(inventory.targets.map(target => target.url), ['/a', '/b']);
   assert.ok(inventory.targets.every(target => target.references.length === 1));
-  assert.deepEqual(stats, {newTargets: 2, existingTargets: 0, verifiedReferences: 2, retainedReferences: 0});
+  assert.deepEqual(stats, {newTargets: 2, existingTargets: 0, verifiedReferences: 2, retainedReferences: 0, truncatedReferences: 0});
 });
 
 test('refuses to replace a readable inventory with one that fails reader limits', async t => {

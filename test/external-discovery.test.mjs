@@ -379,6 +379,33 @@ test('a preview refresh compares retained inventory targets that are no longer d
   assert.ok(inventory.targets.some(target => target.url === '/extra'));
 });
 
+test('robots-disallowed external targets are never saved', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-robots-target-'));
+  const production = await startProduction({robotsBody: 'User-agent: *\nDisallow: /extra\n'});
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  const result = await run(dir, transport(production.origin), production.origin, ['--output', inventoryFile, '--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.rows.every(row => !row.path.startsWith('/extra')));
+  assert.ok(report.external.warnings.some(warning => /disallowed by robots.txt/.test(warning)));
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  assert.ok(inventory.targets.every(target => !target.url.startsWith('/extra')));
+});
+
+test('merges references when distinct URLs share a relative target', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-relative-target-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  const links = [`[A](${production.origin}/guide)`, `[B](${production.origin}/guide#)`];
+  const result = await run(dir, transport(production.origin, {links}), production.origin, ['--output', inventoryFile, '--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  const guide = inventory.targets.find(target => target.url === '/guide');
+  assert.equal(guide.references.length, 2);
+});
+
 test('structured JSON output keeps every source for a target', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'external-sources-'));
   const production = await startProduction();
@@ -388,6 +415,41 @@ test('structured JSON output keeps every source for a target', async t => {
   assert.equal(result.status, 1, result.stderr);
   const row = JSON.parse(result.stdout).rows.find(item => item.path === '/guide#keys');
   assert.equal(row.sources.length, 6);
+});
+
+test('merging a text inventory preserves the existing discovery metadata', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-text-merge-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const citations = join(dir, 'citations.txt');
+  await writeFile(citations, 'https://docs.test/guide\n');
+  const output = join(dir, 'existing.json');
+  await writeFile(output, JSON.stringify({
+    schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'sitemap', coverage: 'partial'}},
+    targets: [{url: '/legacy', discoverySources: ['sitemap'], references: []}]
+  }));
+  const result = await spawnCli(['src/cli.ts', '--production', 'https://docs.test', '--file', citations,
+    '--output', output, '--json'], {...process.env});
+  assert.equal(result.status, 0, result.stderr);
+  const inventory = parseInventoryJson(await readFile(output, 'utf8'), new URL('https://docs.test'));
+  assert.deepEqual(inventory.discovery.production, {method: 'sitemap', coverage: 'partial'});
+});
+
+test('re-exporting a JSON inventory keeps per-target discovery sources', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-sources-json-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const input = join(dir, 'input.json');
+  await writeFile(input, JSON.stringify({
+    schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'sitemap', coverage: 'complete'}},
+    targets: [{url: '/guide', discoverySources: ['github'], references: []}]
+  }));
+  const output = join(dir, 'output.json');
+  const result = await spawnCli(['src/cli.ts', '--production', 'https://docs.test', '--file', input,
+    '--output', output, '--json'], {...process.env});
+  assert.equal(result.status, 0, result.stderr);
+  const inventory = parseInventoryJson(await readFile(output, 'utf8'), new URL('https://docs.test'));
+  assert.deepEqual(inventory.targets[0].discoverySources, ['github']);
 });
 
 test('re-exporting a JSON inventory preserves its saved discovery metadata', async t => {

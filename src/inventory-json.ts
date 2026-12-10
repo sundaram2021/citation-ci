@@ -49,6 +49,8 @@ export type InventoryUpdate = {
   references: Map<string, JsonReference[]>;
   /** Origin-relative target paths observed by production discovery. */
   productionTargets: Set<string>;
+  /** Saved per-target discovery sources carried from a loaded JSON inventory. */
+  sources?: Map<string, string[]>;
   /** Overrides the generation timestamp, mainly for deterministic tests. */
   now?: string;
 };
@@ -58,6 +60,7 @@ export type MergeStats = {
   existingTargets: number;
   verifiedReferences: number;
   retainedReferences: number;
+  truncatedReferences: number;
 };
 
 function fail(message: string): never {
@@ -259,7 +262,8 @@ export function mergeInventory(existing: JsonInventory | undefined, site: URL, u
     if (isSensitiveTarget(new URL(item.url, site))) continue;
     targets.set(item.url, { ...item, references: [...item.references] });
   }
-  const stats: MergeStats = { newTargets: 0, existingTargets: 0, verifiedReferences: 0, retainedReferences: 0 };
+  const stats: MergeStats = { newTargets: 0, existingTargets: 0, verifiedReferences: 0, retainedReferences: 0,
+    truncatedReferences: 0 };
   const verified = new Set<string>();
   // A single source line can reference several targets; verification is tracked per target.
   const identityOf = (url: string, ref: JsonReference) => url + '\n' + ref.repository + '\n' + ref.path + '\n' + (ref.line ?? '');
@@ -278,6 +282,11 @@ export function mergeInventory(existing: JsonInventory | undefined, site: URL, u
     const source = update.production?.method;
     if (source && DISCOVERY_SOURCES.has(source) && !item.discoverySources.includes(source)) item.discoverySources.push(source);
   }
+  for (const [url, sources] of update.sources ?? []) {
+    const item = ensure(url);
+    for (const source of sources)
+      if (DISCOVERY_SOURCES.has(source) && !item.discoverySources.includes(source)) item.discoverySources.push(source);
+  }
   for (const [url, references] of update.references) {
     const item = ensure(url);
     if (!item.discoverySources.includes('github')) item.discoverySources.push('github');
@@ -289,7 +298,9 @@ export function mergeInventory(existing: JsonInventory | undefined, site: URL, u
       stats.verifiedReferences++;
       byIdentity.set(identity, ref);
     }
-    item.references = [...byIdentity.values()].sort(compareReferences).slice(0, MAX_REFERENCES_PER_TARGET);
+    const mergedReferences = [...byIdentity.values()].sort(compareReferences);
+    if (mergedReferences.length > MAX_REFERENCES_PER_TARGET) stats.truncatedReferences++;
+    item.references = mergedReferences.slice(0, MAX_REFERENCES_PER_TARGET);
   }
   for (const item of targets.values()) {
     item.discoverySources.sort();
