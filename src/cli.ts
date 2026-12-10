@@ -216,6 +216,7 @@ async function main() {
     ...(values['github-repo'] ? [`repo:${values['github-repo']}`] : [])];
   let filteredExternal = 0;
   let robotsFiltered = 0;
+  let robotsDeadlineExhausted = 0;
   const externalRobotsPolicy = autoDiscovery?.robots.state === 'available' && autoDiscovery.robots.text !== undefined ?
     parseRobots(autoDiscovery.robots.text, undefined, discoveryDeadline) : undefined;
   if (external) {
@@ -251,8 +252,14 @@ async function main() {
       }
       if (autoDiscovery) {
         // Robots-disallowed external targets are never saved or fetched; unreadable robots fails closed.
-        const allowed = autoDiscovery.robots.state === 'missing' ? true :
-          Boolean(externalRobotsPolicy) && robotsAllows(url, externalRobotsPolicy!, discoveryDeadline) === true;
+        let allowed = false;
+        if (autoDiscovery.robots.state === 'missing') allowed = true;
+        else if (externalRobotsPolicy) {
+          const decision = robotsAllows(url, externalRobotsPolicy, discoveryDeadline);
+          // An expired deadline is not a robots denial; it must fail closed and mark coverage partial.
+          if (decision === undefined) robotsDeadlineExhausted++;
+          else allowed = decision;
+        }
         if (!allowed) { robotsFiltered++; continue; }
       }
       const list = byUrl.get(href);
@@ -275,6 +282,11 @@ async function main() {
   }
   if (filteredExternal) externalWarnings.push(`${filteredExternal} external target(s) outside the configured include/exclude paths were ignored`);
   if (robotsFiltered) externalWarnings.push(`${robotsFiltered} external target(s) disallowed by robots.txt were ignored`);
+  if (robotsDeadlineExhausted && autoDiscovery) {
+    autoDiscovery.coverage = 'partial';
+    if (autoDiscovery.warnings.length < 50)
+      autoDiscovery.warnings.push('external target robots evaluation exceeded the discovery deadline');
+  }
   if (sensitiveTargets.size) externalWarnings.push(`${sensitiveTargets.size} target(s) with sensitive query parameters were excluded from the inventory`);
   // A refresh must still compare retained inventory targets that current discovery no longer finds.
   if (preview && existingInventory) {
