@@ -16,7 +16,7 @@ function search(items, extra = {}) {
 }
 
 function item(repository, path, sha = blob) {
-  return {path, sha, repository: {full_name: repository}};
+  return {path, sha, repository: {full_name: repository, private: false}};
 }
 
 const options = org => ({org, deadline: Date.now() + 10000, token: 't', now: () => Date.now()});
@@ -218,6 +218,26 @@ test('marks skipped scopes partial when the first scope fills the result limit',
   assert.equal(result.coverage, 'partial');
   assert.equal(queries.length, 1);
   assert.ok(result.warnings.some(warning => /before searching every scope/.test(warning)));
+});
+
+test('skips private repositories and keeps earlier candidates after a transient search failure', async () => {
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') {
+      if (url.searchParams.get('page') === '2') return new Response('bad gateway', {status: 502});
+      return search([item('acme/docs', 'README.md'),
+        {path: 'secret.md', sha: blob, repository: {full_name: 'acme/private', private: true}},
+        ...Array.from({length: 99}, (_, index) => item('acme/docs', `doc${index}.md`))], {total_count: 101});
+    }
+    if (url.pathname.endsWith('/commits/HEAD')) return Response.json({sha: commit});
+    return file('[Guide](https://docs.test/guide)');
+  };
+  const result = await discoverExternal(site, options('acme'), get);
+  assert.equal(result.coverage, 'partial');
+  assert.deepEqual([...result.references.keys()], ['https://docs.test/guide']);
+  assert.ok(result.stats.files >= 1);
+  assert.ok(result.warnings.some(warning => /private or unclassified/.test(warning)));
+  assert.ok(result.warnings.some(warning => /stopped early: GitHub code search returned HTTP 502/.test(warning)));
 });
 
 test('finishes in-flight file reads when the request budget is exhausted', async () => {

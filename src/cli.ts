@@ -9,7 +9,7 @@ import { discoverSitemap } from './sitemap.ts';
 import { discoverCrawl } from './crawl.ts';
 import { compilePathMatchers, pathInCrawlScope } from './path-filter.ts';
 import { parseRobots, robotsAllows } from './robots.ts';
-import { isSensitiveTarget, mergeInventory, readInventoryJson, relativeTarget, writeInventoryJson } from './inventory-json.ts';
+import { isSensitiveTarget, mergeInventory, readInventoryJson, referenceSource, relativeTarget, writeInventoryJson } from './inventory-json.ts';
 import type { SitemapResult } from './sitemap.ts';
 import type { Finding, Source } from './check.ts';
 import type { JsonInventory, JsonReference } from './inventory-json.ts';
@@ -263,6 +263,21 @@ async function main() {
   }
   if (filteredExternal) externalWarnings.push(`${filteredExternal} external target(s) outside the configured include/exclude paths were ignored`);
   if (sensitiveTargets.size) externalWarnings.push(`${sensitiveTargets.size} target(s) with sensitive query parameters were excluded from the inventory`);
+  // A refresh must still compare retained inventory targets that current discovery no longer finds.
+  if (preview && existingInventory) {
+    const known = new Set(citations.map(citation => citation.url.href));
+    let retained = 0;
+    for (const target of existingInventory.targets) {
+      const url = new URL(target.url, production);
+      if (known.has(url.href) || isSensitiveTarget(url)) continue;
+      if (!pathInCrawlScope(url.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) continue;
+      citations.push({ url, count: 1, engines: new Set(['inventory']), sources: target.references.map(referenceSource) });
+      if (target.references.length) externalReferences.set(relativeTarget(url), target.references);
+      known.add(url.href);
+      retained++;
+    }
+    if (retained) externalWarnings.push(`${retained} retained inventory target(s) were compared during this refresh`);
+  }
   const rows: { path: string; count: number; engines: string[]; sources?: Source[]; verdict: ReturnType<typeof verdict>;
     production: string; preview: string }[] = [];
   let inspectedComparisonGroups = 0;
@@ -296,7 +311,9 @@ async function main() {
     // External references on one document share a single production fetch, even with different fragments.
     const baselineGroups = new Map<string, URL[]>();
     for (const citation of citations) {
-      if (!externalReferences.has(relativeTarget(citation.url)) || discovery.baseline.has(citation.url.href)) continue;
+      // Auto-discovered targets without a baseline were intentionally withheld (robots, budget); never fetch them here.
+      if (!(externalReferences.has(relativeTarget(citation.url)) || citation.engines.has('inventory')) ||
+          discovery.baseline.has(citation.url.href)) continue;
       const key = citation.url.href.split('#', 1)[0];
       const urls = baselineGroups.get(key);
       if (urls) urls.push(citation.url); else baselineGroups.set(key, [citation.url]);
@@ -440,11 +457,23 @@ async function main() {
       }));
       if (items.length) references.set(relativeTarget(citation.url), items);
     }
+    // Re-exporting a saved inventory must not upgrade coverage or drop its saved discovery metadata.
+    const savedProduction = loadedDiscovery?.production;
+    const productionUpdate = autoDiscovery ? { method: autoDiscovery.method, coverage: autoDiscovery.coverage } :
+      savedProduction ? { method: savedProduction.method,
+        coverage: savedProduction.coverage === 'partial' || existingInventory?.discovery.production?.coverage === 'partial' ?
+          'partial' as const : savedProduction.coverage } :
+      { method: values.file ? 'file' : 'source', coverage: 'complete' as const };
+    const savedGithub = loadedDiscovery?.github;
+    const githubUpdate = externalDiscovery ? { coverage: externalDiscovery.coverage,
+      verifiedAt: externalDiscovery.stats.references > 0 ? now : existingInventory?.discovery.github?.verifiedAt ?? now,
+      scopes: externalDiscovery.scopes } :
+      savedGithub ? { ...savedGithub,
+        coverage: savedGithub.coverage === 'partial' || existingInventory?.discovery.github?.coverage === 'partial' ?
+          'partial' as const : savedGithub.coverage } : undefined;
     const { inventory, stats } = mergeInventory(existingInventory, production, {
-      production: { method: autoDiscovery?.method ?? (values.file ? 'file' : 'source'), coverage: autoDiscovery?.coverage ?? 'complete' },
-      ...(externalDiscovery ? { github: { coverage: externalDiscovery.coverage,
-        verifiedAt: externalDiscovery.stats.references > 0 ? now : existingInventory?.discovery.github?.verifiedAt ?? now,
-        scopes: externalDiscovery.scopes } } : {}),
+      production: productionUpdate,
+      ...(githubUpdate ? { github: githubUpdate } : {}),
       references, productionTargets
     });
     await writeInventoryJson(values.output, inventory, production);

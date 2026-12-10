@@ -35,8 +35,8 @@ async function startProduction({robots = 200, robotsBody = 'User-agent: *\nAllow
   return {origin, requests, close: () => new Promise(resolve => server.close(resolve))};
 }
 
-function transport(origin, {items, unauthorized, extraFragments = false} = {}) {
-  const readme = [
+function transport(origin, {items, unauthorized, extraFragments = false, links} = {}) {
+  const readme = (links ?? [
     `[Keys](${origin}/guide#keys)`,
     `[Keys again](${origin}/guide#keys)`,
     `[Extra](${origin}/extra)`,
@@ -44,8 +44,8 @@ function transport(origin, {items, unauthorized, extraFragments = false} = {}) {
     `[Secret](${origin}/auth?token=hidden)`,
     '[Foreign](https://other.test/nope)',
     ...(extraFragments ? [`[A](${origin}/extra#a)`, `[B](${origin}/extra#b)`] : [])
-  ].join('\n');
-  const search = items ?? [{path: 'README.md', sha: blob, repository: {full_name: 'acme/docs'}}];
+  ]).join('\n');
+  const search = items ?? [{path: 'README.md', sha: blob, repository: {full_name: 'acme/docs', private: false}}];
   return `const realFetch = globalThis.fetch;
   globalThis.fetch = async (input, opts) => {
     const url = new URL(input);
@@ -361,6 +361,42 @@ test('comparison-only runs without GitHub references do not throw', async t => {
   const report = JSON.parse(result.stdout);
   assert.equal(report.external.stats.references, 0);
   assert.match(await readFile(join(dir, 'output'), 'utf8'), /comparison-complete=true/);
+});
+
+test('a preview refresh compares retained inventory targets that are no longer discovered', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-retained-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  assert.equal((await run(dir, transport(production.origin), production.origin, ['--output', inventoryFile])).status, 1);
+  const refreshed = await run(dir, transport(production.origin, {links: [`[Keys](${production.origin}/guide#keys)`]}),
+    production.origin, ['--output', inventoryFile, '--json']);
+  assert.equal(refreshed.status, 1, refreshed.stderr);
+  const report = JSON.parse(refreshed.stdout);
+  assert.equal(report.rows.find(row => row.path === '/extra').verdict, 'pass');
+  assert.ok(report.external.warnings.some(warning => /retained inventory target/.test(warning)));
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  assert.ok(inventory.targets.some(target => target.url === '/extra'));
+});
+
+test('re-exporting a JSON inventory preserves its saved discovery metadata', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-reexport-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const input = join(dir, 'input.json');
+  await writeFile(input, JSON.stringify({
+    schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'sitemap', coverage: 'partial'},
+      github: {coverage: 'partial', verifiedAt: '2026-12-10T00:00:00.000Z', scopes: ['org:acme']}},
+    targets: [{url: '/guide', discoverySources: ['sitemap'], references: []}]
+  }));
+  const output = join(dir, 'output.json');
+  const result = await spawnCli(['src/cli.ts', '--production', 'https://docs.test', '--file', input,
+    '--output', output, '--json'], {...process.env});
+  assert.equal(result.status, 0, result.stderr);
+  const inventory = parseInventoryJson(await readFile(output, 'utf8'), new URL('https://docs.test'));
+  assert.deepEqual(inventory.discovery.production, {method: 'sitemap', coverage: 'partial'});
+  assert.deepEqual(inventory.discovery.github, {coverage: 'partial', verifiedAt: '2026-12-10T00:00:00.000Z',
+    scopes: ['org:acme']});
 });
 
 test('refresh workflow example never pushes to a protected branch directly', async () => {

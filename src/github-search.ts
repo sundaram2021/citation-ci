@@ -168,11 +168,17 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
         if (candidates.size >= maxResults) break;
         if (!raw || typeof raw !== 'object') continue;
         const item = raw as Record<string, unknown>;
-        const repository = (item.repository as Record<string, unknown> | undefined)?.full_name;
+        const repositoryInfo = item.repository as Record<string, unknown> | undefined;
+        const repository = repositoryInfo?.full_name;
         const path = safePath(item.path);
         const blobSha = item.sha;
         if (typeof repository !== 'string' || !REPO.test(repository) || !path || typeof blobSha !== 'string' || !COMMIT.test(blobSha)) {
           partial('GitHub search returned an unsupported file entry');
+          continue;
+        }
+        // Private repository provenance is never published without an explicit opt-in.
+        if (repositoryInfo?.private !== false) {
+          partial('GitHub search returned a result from a private or unclassified repository; private provenance is not reported');
           continue;
         }
         if (!scopeMatches(repository, scope)) continue;
@@ -183,8 +189,12 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
     }
   }
   } catch (error) {
-    if (!(error instanceof BudgetReached)) throw error;
-    partial(error.message);
+    const message = error instanceof Error ? error.message : 'GitHub search failed';
+    if (error instanceof BudgetReached) partial(message);
+    // Authentication, permission, and query errors are not transient: surface them.
+    else if (/authentication failed|is forbidden|rejected the external discovery query/.test(message)) throw error;
+    // A transient search failure keeps candidates from earlier pages and scopes verifiable.
+    else partial(`GitHub search stopped early: ${message}`);
   }
   if (candidates.size >= maxResults)
     partial(`GitHub search reached the ${maxResults}-file limit; additional matches were not considered`);

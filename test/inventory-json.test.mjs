@@ -77,6 +77,16 @@ test('refuses to write an empty inventory', async t => {
   await assert.rejects(stat(file), /ENOENT/);
 });
 
+test('drops sensitive targets from an existing inventory when merging', () => {
+  const existing = {schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: now, discovery: {},
+    targets: [{url: '/legacy?token=x', discoverySources: ['file'], references: []}]};
+  const {inventory} = mergeInventory(existing, site, {
+    production: {method: 'file', coverage: 'complete'},
+    references: new Map([['/guide', [reference()]]]), productionTargets: new Set(['/guide']), now
+  });
+  assert.deepEqual(inventory.targets.map(target => target.url), ['/guide']);
+});
+
 test('merges conservatively, retaining old references and targets', () => {
   const existing = parseInventoryJson(JSON.stringify(base({
     targets: [{url: '/guide#keys', discoverySources: ['sitemap'], references: [reference('old.md', 1)]},

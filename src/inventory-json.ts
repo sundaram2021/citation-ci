@@ -254,7 +254,11 @@ export async function writeInventoryJson(file: string, inventory: JsonInventory,
 
 export function mergeInventory(existing: JsonInventory | undefined, site: URL, update: InventoryUpdate): { inventory: JsonInventory; stats: MergeStats } {
   const targets = new Map<string, JsonTarget>();
-  for (const item of existing?.targets ?? []) targets.set(item.url, { ...item, references: [...item.references] });
+  for (const item of existing?.targets ?? []) {
+    // Credential-bearing targets are never retained or re-exported, even from legacy files.
+    if (isSensitiveTarget(new URL(item.url, site))) continue;
+    targets.set(item.url, { ...item, references: [...item.references] });
+  }
   const stats: MergeStats = { newTargets: 0, existingTargets: 0, verifiedReferences: 0, retainedReferences: 0 };
   const verified = new Set<string>();
   // A single source line can reference several targets; verification is tracked per target.
