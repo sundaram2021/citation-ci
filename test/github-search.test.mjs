@@ -189,3 +189,39 @@ test('honors the deadline and reports bounded warnings', async () => {
   assert.equal(expired.coverage, 'partial');
   assert.ok(expired.warnings.some(warning => /deadline/.test(warning)));
 });
+
+test('marks a search that reaches its result limit partial', async () => {
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') return search([item('acme/docs', 'a.md'), item('acme/docs', 'b.md')]);
+    if (url.pathname.endsWith('/commits/HEAD')) return Response.json({sha: commit});
+    return file('[Guide](https://docs.test/guide)');
+  };
+  const result = await discoverExternal(site, {...options('acme'), maxResults: 1}, get);
+  assert.equal(result.coverage, 'partial');
+  assert.ok(result.warnings.some(warning => /1-file limit/.test(warning)));
+  assert.equal(result.stats.files, 1);
+});
+
+test('finishes in-flight file reads when the request budget is exhausted', async () => {
+  let active = 0, peak = 0;
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') {
+      return search(Array.from({length: 4}, (_, index) => item('acme/docs', `guide${index}.md`)));
+    }
+    if (url.pathname.endsWith('/commits/HEAD')) return Response.json({sha: commit});
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    active--;
+    return file('[Guide](https://docs.test/guide)');
+  };
+  const result = await discoverExternal(site, {...options('acme'), maxRequests: 3}, get);
+  assert.equal(result.coverage, 'partial');
+  assert.equal(active, 0);
+  assert.ok(result.stats.references >= 1);
+  assert.equal(result.stats.requests, 3);
+  assert.ok(result.stats.files >= 1);
+  assert.ok(peak >= 1);
+});

@@ -183,6 +183,8 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
     if (!(error instanceof BudgetReached)) throw error;
     partial(error.message);
   }
+  if (candidates.size >= maxResults)
+    partial(`GitHub search reached the ${maxResults}-file limit; additional matches were not considered`);
   if (!candidates.size) return { references: new Map(), coverage, warnings: warnings.get(), scopes, stats };
 
   const commits = new Map<string, Promise<string>>();
@@ -219,7 +221,7 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
       let commit: string;
       try { commit = await commitFor(candidate.repository); }
       catch (error) {
-        if (error instanceof BudgetReached) throw error;
+        if (error instanceof BudgetReached) { stopped = true; partial(error.message); return; }
         failedRepositories.add(candidate.repository);
         stats.skippedFiles++;
         partial(`${candidate.repository} could not be resolved: ${error instanceof Error ? error.message : 'request failed'}`);
@@ -231,7 +233,7 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
         data = await json(`/repos/${candidate.repository}/contents/${candidate.path.split('/').map(encodeURIComponent).join('/')}?ref=${commit}`,
           `GitHub file ${candidate.repository}/${candidate.path}`);
       } catch (error) {
-        if (error instanceof BudgetReached) throw error;
+        if (error instanceof BudgetReached) { stopped = true; partial(error.message); return; }
         stats.skippedFiles++;
         partial(`${candidate.repository}/${candidate.path} could not be read: ${error instanceof Error ? error.message : 'request failed'}`);
         continue;

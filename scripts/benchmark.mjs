@@ -68,7 +68,7 @@ const inventory = await measure('10000 targets x 2 references merge', () => merg
 const text = serializeInventory(inventory.result.inventory);
 const parsed = await measure('parse 10000-target inventory', () => parseInventoryJson(text, site));
 const dir = await mkdtemp(join(tmpdir(), 'citation-benchmark-'));
-const written = await measure('write 10000-target inventory', () => writeInventoryJson(join(dir, 'inventory.json'), inventory.result.inventory));
+const written = await measure('write 10000-target inventory', () => writeInventoryJson(join(dir, 'inventory.json'), inventory.result.inventory, site));
 await rm(dir, {recursive: true, force: true});
 
 const rows = [

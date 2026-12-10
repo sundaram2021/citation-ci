@@ -86,7 +86,7 @@ Generation runs without a preview. Add `--preview` to generate and compare in on
 
 GitHub code search cannot match a full URL: punctuation is ignored, so querying `"https://docs.example.com/guide"` returns no reliable results. Citation CI instead searches for the hostname phrase, for example `"docs.example.com" in:file org:example`, then fetches each candidate file through the contents API at the repository's resolved `HEAD` commit and parses it with the same Markdown/MDX parser used for `--source-repo`. Only absolute links whose origin exactly equals the production origin are recorded; relative links, protocol-relative links, and foreign origins are ignored. Each reference carries the repository, commit, path, line, an immutable `github.com/{owner}/{repo}/blob/{commit}/{path}#L{line}` permalink, and a verification timestamp. Search indexes the default branch only and files below 384 KiB, so the inventory is a bounded sample of default-branch references, not an exhaustive index of every fork, branch, or private repository.
 
-Scopes are required: use `--github-org OWNER` or `--github-repo OWNER/REPO`, or both. `--github-max-results` caps considered search files (default 200, maximum 1,000) and `--github-max-requests` caps all GitHub API requests in the run (default 50, maximum 2,000). Authentication reuses `GH_SOURCE_TOKEN`; code search requires an authenticated token with access to the searched repositories. A 401 fails the run unless a previous inventory is being refreshed. Rate-limit responses are retried once inside the `Retry-After` window; remaining failures and exhausted budgets mark coverage `partial` and keep every reference verified so far. Search results, file sizes (1 MiB per file, 16 MiB per run), parsed references (5,000), warnings (50), and the overall deadline are bounded.
+Scopes are required: use `--github-org OWNER` or `--github-repo OWNER/REPO`, or both. `--github-max-results` caps considered search files (default 200, maximum 1,000) and `--github-max-requests` caps all GitHub API requests in the run (default 50, maximum 2,000). Authentication reuses `GH_SOURCE_TOKEN`; code search requires an authenticated token with access to the searched repositories. A 401 fails the run unless a previous inventory is being refreshed. Rate-limit responses are retried once inside the `Retry-After` window; remaining failures and exhausted budgets mark coverage `partial` and keep every reference verified so far. Partial GitHub coverage sets `discovery-complete: false`, so enforce mode fails closed and report mode passes only after a completed comparison, exactly like partial production discovery. A generation run that verifies no references and has no previous inventory fails instead of writing an empty inventory. Search results, file sizes (1 MiB per file, 16 MiB per run), parsed references (5,000), warnings (50), and the overall deadline are bounded.
 
 ### Inventory format and refresh
 
@@ -110,12 +110,12 @@ The inventory stores only origin-relative targets, commit-pinned permalinks, and
 
 | Scenario | Time | Details |
 | --- | ---: | --- |
-| GitHub discovery, 100 files × 4 links | 233 ms | 400 references |
-| GitHub discovery, 1,000 files × 2 links | 504 ms | 2,000 references |
-| GitHub discovery, 100 files with one duplicate link | 40 ms | 100 unique references |
-| Inventory merge, 10,000 targets × 2 references | 95 ms | 8.5 MiB |
-| Inventory parse, 10,000 targets | 225 ms | 10,000 targets |
-| Inventory atomic write, 10,000 targets | 45 ms | temporary file + rename |
+| GitHub discovery, 100 files × 4 links | 250 ms | 400 references |
+| GitHub discovery, 1,000 files × 2 links | 524 ms | 2,000 references |
+| GitHub discovery, 100 files with one duplicate link | 42 ms | 100 unique references |
+| Inventory merge, 10,000 targets × 2 references | 117 ms | 8.5 MiB |
+| Inventory parse, 10,000 targets | 222 ms | 10,000 targets |
+| Inventory atomic write, 10,000 targets | 216 ms | validated, temporary file + rename |
 
 These are local fixture measurements, not guarantees; real runs are dominated by GitHub's search and contents API latency and rate limits.
 

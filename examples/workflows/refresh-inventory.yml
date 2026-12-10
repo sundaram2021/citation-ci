@@ -40,12 +40,12 @@ jobs:
           BRANCH: citation-inventory-refresh
           INVENTORY: ${{ steps.refresh.outputs.inventory-file }}
         run: |
-          if git diff --quiet -- "$INVENTORY"; then
+          git switch -c "$BRANCH"
+          git add "$INVENTORY"
+          if git diff --cached --quiet -- "$INVENTORY"; then
             echo "Inventory is unchanged."
             exit 0
           fi
-          git switch -c "$BRANCH"
-          git add "$INVENTORY"
           git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               commit -m 'Refresh external citation inventory'

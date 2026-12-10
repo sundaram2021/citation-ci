@@ -28,7 +28,7 @@ async function startProduction() {
   return {origin, close: () => new Promise(resolve => server.close(resolve))};
 }
 
-function transport(origin, {items} = {}) {
+function transport(origin, {items, unauthorized} = {}) {
   const readme = [
     `[Keys](${origin}/guide#keys)`,
     `[Keys again](${origin}/guide#keys)`,
@@ -44,6 +44,7 @@ function transport(origin, {items} = {}) {
     const auth = new Headers(opts.headers).get('authorization');
     if (url.origin === '${origin}') return realFetch(input, opts);
     if (url.hostname === 'api.github.com') {
+      if (${unauthorized ? 'true' : 'false'}) return new Response('{}', {status: 401});
       if (auth !== 'Bearer g') throw new Error('missing GitHub token');
       if (url.pathname === '/search/code') {
         if (url.searchParams.get('q') !== '"127.0.0.1" in:file org:acme') throw new Error('unexpected query ' + url.searchParams.get('q'));
@@ -58,7 +59,7 @@ function transport(origin, {items} = {}) {
       throw new Error('unexpected GitHub request ' + url.pathname);
     }
     if (url.hostname === 'preview.test') {
-      if (url.pathname === '/auth') return new Response('missing', {status: 404});
+      if (url.pathname === '/auth') throw new Error('sensitive target must never be requested');
       if (url.pathname === '/guide') return new Response('<h2>Keys moved</h2>', {headers: {'content-type': 'text/html'}});
       if (url.pathname === '/extra') return new Response('<p>Extra</p>', {headers: {'content-type': 'text/html'}});
     }
@@ -189,6 +190,62 @@ test('generation from a file records its targets in the inventory', async t => {
   assert.deepEqual(inventory.targets[0].discoverySources, ['file']);
   assert.deepEqual(inventory.discovery.production, {method: 'file', coverage: 'complete'});
   assert.match(JSON.parse(result.stdout).summary, /1 targets inventoried/);
+});
+
+test('a refresh keeps its inventory when GitHub authentication fails', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-401-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  assert.equal((await run(dir, transport(production.origin), production.origin, ['--output', inventoryFile])).status, 1);
+  const before = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  const result = await run(dir, transport(production.origin, {unauthorized: true}), production.origin,
+    ['--output', inventoryFile, '--json']);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /retaining the existing inventory/);
+  const after = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  assert.deepEqual(after.targets, before.targets);
+  assert.equal(after.discovery.github.coverage, 'partial');
+  assert.equal(after.discovery.github.verifiedAt, before.discovery.github.verifiedAt);
+});
+
+test('excluded paths are never inspected or inventoried from external references', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-exclude-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  const result = await run(dir, transport(production.origin), production.origin,
+    ['--exclude-path', '/extra', '--output', inventoryFile, '--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.rows.every(row => !row.path.startsWith('/extra')));
+  assert.ok(report.external.warnings.some(warning => /outside the configured include\/exclude paths/.test(warning)));
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  assert.ok(inventory.targets.every(target => target.url !== '/extra'));
+});
+
+test('source-repository references are preserved in generated inventories', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-source-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const inventoryFile = join(dir, 'inventory.json');
+  const published = '2'.repeat(40), tree = '3'.repeat(40);
+  const script = `globalThis.fetch = async (input, opts) => {
+    const url = new URL(input);
+    if (new Headers(opts.headers).get('authorization') !== 'Bearer g') throw new Error('missing token');
+    if (url.pathname === '/repos/acme/docs/commits/HEAD') return Response.json({sha: '${published}', commit: {tree: {sha: '${tree}'}}});
+    if (url.pathname === '/repos/acme/docs/git/trees/${tree}') return Response.json({tree: [{path: 'README.md', type: 'blob', mode: '100644', size: 40, sha: 'abc'}]});
+    if (url.pathname === '/repos/acme/docs/git/blobs/abc') return Response.json({encoding: 'base64', content: ${JSON.stringify(Buffer.from('[Guide](https://docs.test/guide)').toString('base64'))}});
+    throw new Error('unexpected request ' + url.href);
+  };`;
+  const result = await spawnCli(['--import', 'data:text/javascript;base64,' + Buffer.from(script).toString('base64'),
+    'src/cli.ts', '--production', 'https://docs.test', '--source-repo', 'acme/docs', '--output', inventoryFile, '--json'],
+    {...process.env, GH_SOURCE_TOKEN: 'g'});
+  assert.equal(result.status, 0, result.stderr);
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL('https://docs.test'));
+  assert.deepEqual(inventory.targets.map(target => target.url), ['/guide']);
+  assert.deepEqual(inventory.targets[0].references.map(ref => ref.permalink),
+    [`https://github.com/acme/docs/blob/${published}/README.md#L1`]);
+  assert.deepEqual(inventory.discovery.production, {method: 'source', coverage: 'complete'});
 });
 
 test('refresh workflow example never pushes to a protected branch directly', async () => {

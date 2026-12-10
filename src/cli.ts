@@ -8,6 +8,7 @@ import { previewForCommit } from './vercel.ts';
 import { discoverSitemap } from './sitemap.ts';
 import { discoverCrawl } from './crawl.ts';
 import { compilePathMatchers, pathInCrawlScope } from './path-filter.ts';
+import { parseRobots, robotsAllows } from './robots.ts';
 import { isSensitiveTarget, mergeInventory, readInventoryJson, relativeTarget, writeInventoryJson } from './inventory-json.ts';
 import type { SitemapResult } from './sitemap.ts';
 import type { Finding, Source } from './check.ts';
@@ -101,17 +102,19 @@ async function main() {
   let citations = loaded ? loaded.citations : values['source-repo'] ?
     await discover(production, values['source-repo'], values['source-path']) : [];
   let autoDiscovery: (SitemapResult & { method: 'sitemap' | 'crawl' | 'combined'; fallbackReason?: string; robotsBlocked: number }) | undefined;
+  const includePaths = values['include-path'] ?? [];
+  const excludePaths = values['exclude-path'] ?? [];
+  const includeMatchers = compilePathMatchers(includePaths, 'include');
+  const excludeMatchers = compilePathMatchers(excludePaths, 'exclude');
+  const crawlSeedPaths = new Set(['/']);
   if (values['auto-discover']) {
     const deadline = Date.now() + discoveryTimeout;
     const requestBudget = { remaining: maxPages + 2000 };
     const discoveryOptions = {
       maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
-      deadline, requestBudget, includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? [],
+      deadline, requestBudget, includePaths, excludePaths,
       anchors: anchors as 'none' | 'headings' | 'all', maxAnchorsPerPage: maxAnchors, errorPageMarker: policy.errorPageMarker
     };
-    const includeMatchers = compilePathMatchers(discoveryOptions.includePaths, 'include');
-    const excludeMatchers = compilePathMatchers(discoveryOptions.excludePaths, 'exclude');
-    const crawlSeedPaths = new Set(['/']);
     const inspectProduction = async (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
       anchorFindings: Map<string, Finding>, onAnchorFailure: () => void, onInvalidAnchor: () => void,
       onLinkLimit: () => void,
@@ -189,14 +192,32 @@ async function main() {
     else productionTargets.add(relativeTarget(url));
   };
   for (const citation of citations) recordProductionTarget(citation.url);
+  let existingInventory: JsonInventory | undefined = loaded?.json;
+  if (values.output && !existingInventory) {
+    try { existingInventory = (await readInventoryJson(production, values.output)).inventory; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
   let externalDiscovery: Awaited<ReturnType<typeof discoverExternal>> | undefined;
   let externalReferences = new Map<string, JsonReference[]>();
   const externalWarnings: string[] = [];
+  const githubScopes = [...(values['github-org'] ? [`org:${values['github-org']}`] : []),
+    ...(values['github-repo'] ? [`repo:${values['github-repo']}`] : [])];
+  let filteredExternal = 0;
   if (external) {
-    externalDiscovery = await discoverExternal(production, {
-      org: values['github-org'], repo: values['github-repo'], maxResults: githubMaxResults, maxRequests: githubMaxRequests,
-      requestTimeout, deadline: Date.now() + discoveryTimeout
-    });
+    try {
+      externalDiscovery = await discoverExternal(production, {
+        org: values['github-org'], repo: values['github-repo'], maxResults: githubMaxResults, maxRequests: githubMaxRequests,
+        requestTimeout, deadline: Date.now() + discoveryTimeout
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'GitHub external discovery failed';
+      // A refresh keeps its previously verified references when authentication stops the new search.
+      if (existingInventory?.discovery.github && /authentication failed/.test(message)) {
+        externalWarnings.push(`GitHub external discovery failed; retaining the existing inventory: ${message}`);
+        externalDiscovery = { references: new Map(), coverage: 'partial', warnings: [], scopes: githubScopes,
+          stats: {searchRequests: 0, fileRequests: 0, requests: 0, repositories: 0, files: 0, skippedFiles: 0, changedFiles: 0, references: 0} };
+      } else throw error;
+    }
     externalWarnings.push(...externalDiscovery.warnings);
     const verifiedAt = new Date().toISOString();
     const byUrl = new Map<string, (typeof citations)[number][]>();
@@ -207,6 +228,12 @@ async function main() {
     }
     for (const [href, sources] of externalDiscovery.references) {
       const url = new URL(href);
+      // Credential-like query strings are never sent to either origin or written to the inventory.
+      if (isSensitiveTarget(url)) { sensitiveTargets.add(relativeTarget(url)); continue; }
+      if (!pathInCrawlScope(url.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) {
+        filteredExternal++;
+        continue;
+      }
       const list = byUrl.get(href);
       if (list) {
         for (const citation of list) {
@@ -218,7 +245,6 @@ async function main() {
         citations.push(citation);
         byUrl.set(href, [citation]);
       }
-      if (isSensitiveTarget(url)) sensitiveTargets.add(relativeTarget(url));
       const references = externalReferences.get(relativeTarget(url)) ?? [];
       for (const source of sources) references.push({ provider: 'github', repository: source.repo, commit: source.commit,
         path: source.path, ...(source.line ? { line: source.line } : {}), permalink: source.permalink,
@@ -226,6 +252,7 @@ async function main() {
       externalReferences.set(relativeTarget(url), references);
     }
   }
+  if (filteredExternal) externalWarnings.push(`${filteredExternal} external target(s) outside the configured include/exclude paths were ignored`);
   if (sensitiveTargets.size) externalWarnings.push(`${sensitiveTargets.size} target(s) with sensitive query parameters were excluded from the inventory`);
   const rows: { path: string; count: number; engines: string[]; sources?: Source[]; verdict: ReturnType<typeof verdict>;
     production: string; preview: string }[] = [];
@@ -233,14 +260,24 @@ async function main() {
   if (preview) {
   const previewSite = preview;
   if (autoDiscovery) {
-    // External anchors outside the configured discovery mode have no baseline yet; inspect them directly.
+    // External anchors outside the configured discovery mode have no baseline yet; inspect them directly
+    // with the same top-anchor and path/robots policy that guards preview inspection.
+    const discovery = autoDiscovery;
+    const robotsPolicy = discovery.robots.state === 'available' && discovery.robots.text ?
+      parseRobots(discovery.robots.text, undefined, Date.now() + discoveryTimeout) : undefined;
+    const robotsBlocked = new Set(discovery.robotsBlockedUrls);
+    const baselinePolicy = { ...policy, verifyTopAnchor: true, beforeRequest: async (target: URL) => {
+      if (!pathInCrawlScope(target.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) return false;
+      if (robotsBlocked.has(target.href)) return false;
+      return robotsPolicy ? robotsAllows(target, robotsPolicy, Date.now() + discoveryTimeout) === true : true;
+    } };
     const missingBaselines = citations.filter(citation => externalReferences.has(relativeTarget(citation.url)) &&
-      !autoDiscovery!.baseline.has(citation.url.href));
+      !discovery.baseline.has(citation.url.href));
     const pendingBaselines = missingBaselines.values();
     async function baselineWorker() {
       for (const citation of pendingBaselines) {
-        const [finding] = await inspectDocument([citation.url], production, policy);
-        autoDiscovery!.baseline.set(citation.url.href, finding);
+        const [finding] = await inspectDocument([citation.url], production, baselinePolicy);
+        discovery.baseline.set(citation.url.href, finding);
       }
     }
     await Promise.all(Array.from({length: Math.min(concurrency, missingBaselines.length)}, baselineWorker));
@@ -357,24 +394,31 @@ async function main() {
     const findings = rows.filter(row => row.verdict === 'regression' || row.verdict === 'inconclusive');
     await writeFile(process.env.CITATION_COMMENT_FILE, JSON.stringify({summary, findings: findings.slice(0, 5)}));
   }
+  if (externalDiscovery && externalDiscovery.stats.references === 0 && !existingInventory?.discovery.github)
+    throw new Error('GitHub external discovery verified no references; refusing to generate an empty inventory');
   if (values.output) {
-    let existing: JsonInventory | undefined = loaded?.json;
-    if (!existing) {
-      try { existing = (await readInventoryJson(production, values.output)).inventory; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    }
     const references = new Map<string, JsonReference[]>();
-    for (const [target, items] of externalReferences) if (!sensitiveTargets.has(target)) references.set(target, items);
-    const { inventory, stats } = mergeInventory(existing, production, {
+    const now = new Date().toISOString();
+    for (const citation of citations) {
+      if (isSensitiveTarget(citation.url)) continue;
+      const items = (citation.sources ?? []).filter(source => source.repo && source.commit).map(source => ({
+        provider: 'github' as const, repository: source.repo, commit: source.commit, path: source.path,
+        ...(source.line ? { line: source.line } : {}), permalink: source.permalink, verifiedAt: source.verifiedAt ?? now
+      }));
+      if (items.length) references.set(relativeTarget(citation.url), items);
+    }
+    const { inventory, stats } = mergeInventory(existingInventory, production, {
       production: { method: autoDiscovery?.method ?? (values.file ? 'file' : 'source'), coverage: autoDiscovery?.coverage ?? 'complete' },
-      ...(externalDiscovery && externalDiscovery.stats.references > 0 ?
-        { github: { coverage: externalDiscovery.coverage, verifiedAt: new Date().toISOString(), scopes: externalDiscovery.scopes } } : {}),
+      ...(externalDiscovery ? { github: { coverage: externalDiscovery.coverage,
+        verifiedAt: externalDiscovery.stats.references > 0 ? now : existingInventory?.discovery.github?.verifiedAt ?? now,
+        scopes: externalDiscovery.scopes } } : {}),
       references, productionTargets
     });
     await writeInventoryJson(values.output, inventory, production);
     console.error(`Citation inventory: ${values.output} (${stats.newTargets} new targets, ${stats.existingTargets} retained targets, ${stats.verifiedReferences} verified references, ${stats.retainedReferences} retained references)`);
   }
-  const discoveryComplete = !autoDiscovery || autoDiscovery.coverage === 'complete';
+  const discoveryComplete = (!autoDiscovery || autoDiscovery.coverage === 'complete') &&
+    (!externalDiscovery || externalDiscovery.coverage === 'complete');
   const comparisonComplete = !preview || inspectedComparisonGroups > 0;
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,
     `comparison-complete=${comparisonComplete}\ndiscovery-complete=${discoveryComplete}\n`);
