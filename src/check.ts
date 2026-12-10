@@ -98,7 +98,9 @@ async function readHtml(res: Response) {
       chunks.push(value);
     }
     const bytes = Buffer.concat(chunks);
-    const charset = new MIMEType(res.headers.get('content-type')!).params.get('charset') ?? detectCharset(bytes);
+    const contentType = res.headers.get('content-type') ?? '';
+    const charset = new MIMEType(contentType).params.get('charset') ??
+      detectCharset(bytes, /^application\/xhtml\+xml(?:\s*;|$)/i.test(contentType));
     return new TextDecoder(charset).decode(bytes);
   } finally {
     await reader.cancel();
@@ -109,12 +111,12 @@ function unknown(error: unknown): Finding {
   return { state: 'unknown', detail: error instanceof Error ? error.message : 'request failed' };
 }
 
-function detectCharset(bytes: Buffer) {
+function detectCharset(bytes: Buffer, xhtml = false) {
   if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) return 'utf-8';
   if (bytes[0] === 0xFF && bytes[1] === 0xFE) return 'utf-16le';
   if (bytes[0] === 0xFE && bytes[1] === 0xFF) return 'utf-16be';
   const head = bytes.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?-->/g, '');
-  const xmlDeclared = /^\s*<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)["']/i.exec(head)?.[1];
+  const xmlDeclared = xhtml ? /^\s*<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)["']/i.exec(head)?.[1] : undefined;
   if (xmlDeclared) {
     try {
       const encoding = new TextDecoder(xmlDeclared).encoding;
@@ -151,6 +153,11 @@ function* htmlTags(html: string): Generator<HtmlTag> {
   const lower = html.toLowerCase();
   let i = html.indexOf('<');
   while (i >= 0) {
+    if (html.startsWith('<![CDATA[', i)) {
+      const end = html.indexOf(']]>', i + 9);
+      i = html.indexOf('<', end < 0 ? html.length : end + 3);
+      continue;
+    }
     if (html.startsWith('<!--', i)) {
       const end = html.indexOf('-->', i + 4);
       i = html.indexOf('<', end < 0 ? html.length : end + 3);

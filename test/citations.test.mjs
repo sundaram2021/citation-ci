@@ -178,6 +178,25 @@ test('prefixed XHTML scripts and script strings keep later headings', async t =>
   }
 });
 
+test('XML declarations are ignored for text/html responses', async t => {
+  const body = '<?xml version="1.0" encoding="windows-1252"?><h2 id="café">A</h2>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'utf8'),
+    {headers: {'content-type': 'text/html'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+});
+
+test('CDATA sections do not contribute XHTML anchors', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><div><![CDATA[ a > b <h2 id="fake"> ]]></div>' +
+    '<h2 id="real">A</h2></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['real']);
+});
+
 test('XHTML pages honor an XML encoding declaration', async t => {
   const body = '<?xml version="1.0" encoding="iso-8859-1"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="café">A</h2></body></html>';
   t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
