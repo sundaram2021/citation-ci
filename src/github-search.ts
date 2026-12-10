@@ -271,11 +271,12 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
       }
     }
   }
-  try {
-    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, candidates.size) }, worker));
-  } catch (error) {
-    if (!(error instanceof BudgetReached)) throw error;
-    partial(error.message);
+  // Settle every worker so no reference or statistic can change after this function returns.
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(CONCURRENCY, candidates.size) }, worker));
+  for (const result of settled) {
+    if (result.status !== 'rejected') continue;
+    if (!(result.reason instanceof BudgetReached)) throw result.reason;
+    partial(result.reason instanceof Error ? result.reason.message : 'GitHub discovery budget reached');
   }
   if (stopped && coverage === 'complete') coverage = 'partial';
   for (const items of references.values()) items.sort((a, b) => a.repo.localeCompare(b.repo) || a.path.localeCompare(b.path) || (a.line ?? 0) - (b.line ?? 0));

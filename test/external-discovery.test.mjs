@@ -10,10 +10,15 @@ import {parseInventoryJson} from '../src/inventory-json.ts';
 const commit = 'd'.repeat(40);
 const blob = 'e'.repeat(40);
 
-async function startProduction() {
+async function startProduction({robots = 200} = {}) {
+  const requests = [];
   const server = createServer((request, response) => {
     const path = new URL(request.url, 'http://127.0.0.1').pathname;
-    if (path === '/robots.txt') { response.writeHead(200, {'content-type': 'text/plain'}); response.end('User-agent: *\nAllow: /\n'); return; }
+    requests.push(path);
+    if (path === '/robots.txt') {
+      if (robots !== 200) { response.writeHead(robots); response.end('unavailable'); return; }
+      response.writeHead(200, {'content-type': 'text/plain'}); response.end('User-agent: *\nAllow: /\n'); return;
+    }
     if (path === '/sitemap.xml') {
       response.writeHead(200, {'content-type': 'application/xml'});
       response.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/guide</loc></url></urlset>`);
@@ -25,7 +30,7 @@ async function startProduction() {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  return {origin, close: () => new Promise(resolve => server.close(resolve))};
+  return {origin, requests, close: () => new Promise(resolve => server.close(resolve))};
 }
 
 function transport(origin, {items, unauthorized} = {}) {
@@ -246,6 +251,18 @@ test('source-repository references are preserved in generated inventories', asyn
   assert.deepEqual(inventory.targets[0].references.map(ref => ref.permalink),
     [`https://github.com/acme/docs/blob/${published}/README.md#L1`]);
   assert.deepEqual(inventory.discovery.production, {method: 'source', coverage: 'complete'});
+});
+
+test('external baselines fail closed when robots.txt is unreadable', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-robots-'));
+  const production = await startProduction({robots: 503});
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const result = await run(dir, transport(production.origin), production.origin, ['--json']);
+  assert.equal(result.status, 2, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.rows.every(row => row.verdict === 'inconclusive'));
+  assert.ok(!production.requests.includes('/extra'));
+  assert.ok(report.rows.every(row => !row.path.startsWith('/extra') || /blocked/.test(row.production)));
 });
 
 test('refresh workflow example never pushes to a protected branch directly', async () => {

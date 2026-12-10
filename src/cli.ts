@@ -266,10 +266,13 @@ async function main() {
     const robotsPolicy = discovery.robots.state === 'available' && discovery.robots.text ?
       parseRobots(discovery.robots.text, undefined, Date.now() + discoveryTimeout) : undefined;
     const robotsBlocked = new Set(discovery.robotsBlockedUrls);
+    // A missing robots file permits requests; an unreadable or oversized one fails closed like discovery does.
+    const robotsAllow = (target: URL) => discovery.robots.state === 'missing' ? true :
+      Boolean(robotsPolicy) && robotsAllows(target, robotsPolicy!, Date.now() + discoveryTimeout) === true;
     const baselinePolicy = { ...policy, verifyTopAnchor: true, beforeRequest: async (target: URL) => {
       if (!pathInCrawlScope(target.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) return false;
       if (robotsBlocked.has(target.href)) return false;
-      return robotsPolicy ? robotsAllows(target, robotsPolicy, Date.now() + discoveryTimeout) === true : true;
+      return robotsAllow(target);
     } };
     const missingBaselines = citations.filter(citation => externalReferences.has(relativeTarget(citation.url)) &&
       !discovery.baseline.has(citation.url.href));
