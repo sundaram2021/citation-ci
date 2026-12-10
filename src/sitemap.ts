@@ -267,7 +267,7 @@ function sitemapUrl(raw: string, base: URL, origin: URL) {
 export async function discoverSitemap(origin: URL, options: SitemapOptions,
   inspect: (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
     anchorFindings: Map<string, Finding>, onAnchorFailure: () => void, onInvalidAnchor: () => void,
-    discoveredLinks?: Set<string>, beforeRequest?: (url: URL) => Promise<boolean>) => Promise<Finding>,
+    onLinkLimit: () => void, discoveredLinks?: Set<string>, beforeRequest?: (url: URL) => Promise<boolean>) => Promise<Finding>,
   get: typeof fetch = rawGet): Promise<SitemapResult> {
   const deadline = options.deadline ?? Date.now() + options.discoveryTimeout;
   validatePathFilterCount(options.includePaths, options.excludePaths);
@@ -384,6 +384,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   };
   const fallbackUrl = new URL('/sitemap.xml', origin);
   let fallbackTried = false;
+  let optionalFallbackProbe = false;
   const queueFallback = () => {
     if (fallbackTried || seenSitemaps.has(fallbackUrl.href) || queuedSitemaps.has(fallbackUrl.href) || parsedSitemaps.has(fallbackUrl.href)) return false;
     if (Date.now() >= deadline) return false;
@@ -432,13 +433,22 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
           if (item.url.href === fallbackUrl.href) fallbackFinalUrl = error.url;
           continue;
         }
-        inventoryComplete = false;
         const message = error instanceof Error ? error.message : 'request failed';
-        if (!/HTTP (?:404|410)\b/.test(message)) sitemapFailureOtherThanMissing = true;
-        coverage = 'partial';
-        warn(`sitemap ${item.url.pathname} could not be read: ${message}`);
+        const missingOptionalFallback = optionalFallbackProbe && item.url.href === fallbackUrl.href &&
+          /HTTP (?:404|410)\b/.test(message);
+        if (!missingOptionalFallback) {
+          inventoryComplete = false;
+          if (!/HTTP (?:404|410)\b/.test(message)) sitemapFailureOtherThanMissing = true;
+          coverage = 'partial';
+          warn(`sitemap ${item.url.pathname} could not be read: ${message}`);
+        }
         await response?.body?.cancel().catch(() => {});
         continue;
+      }
+      if (optionalFallbackProbe && item.url.href === fallbackUrl.href) {
+        coverage = 'partial';
+        warn('declared sitemaps yielded no eligible pages; checked /sitemap.xml instead');
+        optionalFallbackProbe = false;
       }
       parsedSitemaps.add(finalSitemapUrl.href);
       parsedDepth.set(finalSitemapUrl.href, item.depth);
@@ -514,8 +524,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     if (replayed) continue;
     if (pages.size) break;
     if (!queueFallback()) break;
-    coverage = 'partial';
-    warn('declared sitemaps yielded no eligible pages; checked /sitemap.xml instead');
+    optionalFallbackProbe = true;
   }
   const sitemapStatus: SitemapResult['sitemapStatus'] = pages.size ? (inventoryComplete ? 'usable' : 'incomplete') :
     sitemapDocuments ? (inventoryComplete ? 'empty' : 'incomplete') :
@@ -547,19 +556,24 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
       let anchorLimitReached = false;
       let anchorScanFailed = false;
       let invalidAnchor = false;
+      let linkLimitReached = false;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return { url, found, anchorFindings, result: undefined, anchorLimitReached, anchorScanFailed, invalidAnchor };
       const result = await inspect(url, found, AbortSignal.timeout(Math.min(options.requestTimeout, remaining)),
         () => { anchorLimitReached = true; }, anchorFindings, () => { anchorScanFailed = true; }, () => { invalidAnchor = true; },
-        pageLinks, robotsGate);
-      return { url, found, anchorFindings, pageLinks, result, anchorLimitReached, anchorScanFailed, invalidAnchor };
+        () => { linkLimitReached = true; }, pageLinks, robotsGate);
+      return { url, found, anchorFindings, pageLinks, result, anchorLimitReached, anchorScanFailed, invalidAnchor, linkLimitReached };
     }));
     if (Date.now() >= deadline) {
       coverage = 'partial';
       if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');
       deadlineWarningReported = true;
     }
-    for (const { url, found, anchorFindings, pageLinks, result, anchorLimitReached, anchorScanFailed, invalidAnchor } of inspected) {
+    for (const { url, found, anchorFindings, pageLinks, result, anchorLimitReached, anchorScanFailed, invalidAnchor, linkLimitReached } of inspected) {
+      if (linkLimitReached) {
+        coverage = 'partial'; inventoryComplete = false;
+        warn('per-document discovered HTML link inventory limit reached');
+      }
       if (pageLinks) {
         const retained: string[] = [];
         for (const link of pageLinks) {

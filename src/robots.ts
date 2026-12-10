@@ -55,7 +55,9 @@ export function parseRobots(text: string, userAgent = PRODUCT_TOKEN, deadline?: 
       continue;
     }
     if (field !== 'allow' && field !== 'disallow') continue;
-    if (!group || !value) continue;
+    if (!group) continue;
+    hasRules = true;
+    if (!value) continue;
     if (!value.startsWith('/')) { malformed++; continue; }
     const pattern = normalizePercentEncoding(value);
     totalRuleBytes += Buffer.byteLength(pattern);
@@ -63,7 +65,6 @@ export function parseRobots(text: string, userAgent = PRODUCT_TOKEN, deadline?: 
       return { rules: [], malformed: malformed + 1, denyAll: true };
     group.rules.push({ allow: field === 'allow', pattern, specificity: specificity(pattern) });
     totalRules++;
-    hasRules = true;
   }
   const productToken = userAgent.split(/[ /]/, 1)[0].toLowerCase();
   const matching = groups.filter(candidate => candidate.agents.includes(productToken));

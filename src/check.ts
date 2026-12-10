@@ -32,6 +32,8 @@ function decodeXmlEntities(value: string) {
 
 const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr']);
+const isElementNode = (node: DefaultTreeAdapterTypes.Node): node is DefaultTreeAdapterTypes.Element =>
+  'tagName' in node && 'attrs' in node;
 
 // XML parsing keeps self-closing headings from absorbing sibling content in XHTML.
 function xmlAnchorIds(html: string, mode: 'headings' | 'all', deadline?: number) {
@@ -72,37 +74,60 @@ function anchorIds(html: string, mode: 'headings' | 'all' = 'all', xml = false, 
   return staticDocument(html, mode, false, deadline).anchors;
 }
 
-function staticDocument(html: string, mode: 'headings' | 'all', navigation = true, deadline?: number) {
+function staticDocument(html: string, mode: 'headings' | 'all', navigation = true, deadline?: number,
+  documentUrl?: URL, onLink?: (url: URL) => boolean) {
   const ids = new Set<string>();
+  const allIds = new Set<string>();
+  const root = parse(html);
   const stack: { node: DefaultTreeAdapterTypes.Node; inHeading: boolean; inHead: boolean }[] =
-    [{ node: parse(html), inHeading: false, inHead: false }];
-  const links: string[] = [];
-  const baseHrefs: string[] = [];
+    [{ node: root, inHeading: false, inHead: false }];
+  let base: URL | undefined;
   let processed = 0;
   while (stack.length) {
     if ((processed++ & 255) === 0 && deadline !== undefined && Date.now() >= deadline)
       throw new Error('discovery deadline exceeded');
     const { node, inHeading, inHead } = stack.pop()!;
-    const heading = inHeading || ('tagName' in node && /^h[1-6]$/.test(node.tagName));
-    if ('attrs' in node) {
-      if (navigation && node.tagName === 'base' && inHead) {
-        const href = node.attrs.find(attr => attr.name === 'href')?.value;
-        if (href !== undefined) baseHrefs.push(href);
+    const element = isElementNode(node) ? node : undefined;
+    const heading = inHeading || Boolean(element && /^h[1-6]$/.test(element.tagName));
+    if (element) {
+      if (navigation && element.tagName === 'base' && inHead) {
+        const href = element.attrs.find(attr => attr.name === 'href')?.value;
+        if (href !== undefined && documentUrl && !base) {
+          try { base = new URL(href, documentUrl); } catch { /* Invalid base URLs are ignored. */ }
+        }
       }
-      if (navigation && (node.tagName === 'a' || node.tagName === 'area')) {
-        const href = node.attrs.find(attr => attr.name === 'href')?.value;
-        if (href !== undefined) links.push(href);
-      }
-      for (const attr of node.attrs) {
+      for (const attr of element.attrs) {
         const headingId = attr.name === 'id' && (mode === 'all' || heading);
-        const legacyNamedAnchor = mode === 'all' && node.tagName === 'a' && attr.name === 'name';
-        if (attr.value && (headingId || legacyNamedAnchor)) ids.add(attr.value);
+        const namedAnchor = element.tagName === 'a' && attr.name === 'name';
+        if (attr.value && (attr.name === 'id' || namedAnchor)) allIds.add(attr.value);
+        if (attr.value && (headingId || (mode === 'all' && namedAnchor))) ids.add(attr.value);
       }
     }
     if ('childNodes' in node) for (let i = node.childNodes.length - 1; i >= 0; i--)
-      stack.push({ node: node.childNodes[i], inHeading: heading, inHead: inHead || ('tagName' in node && node.tagName === 'head') });
+      stack.push({ node: node.childNodes[i], inHeading: heading, inHead: inHead || Boolean(element && element.tagName === 'head') });
   }
-  return { anchors: ids, links, baseHrefs };
+  let linksComplete = true;
+  if (navigation && documentUrl && onLink) {
+    const pending: DefaultTreeAdapterTypes.Node[] = [root];
+    let visited = 0;
+    while (pending.length) {
+      if ((visited++ & 255) === 0 && deadline !== undefined && Date.now() >= deadline)
+        throw new Error('discovery deadline exceeded');
+      const node = pending.pop()!;
+      const element = isElementNode(node) ? node : undefined;
+      if (element && (element.tagName === 'a' || element.tagName === 'area')) {
+        const href = element.attrs.find(attr => attr.name === 'href')?.value;
+        if (href !== undefined) {
+          try {
+            if (!onLink(new URL(href, base ?? documentUrl))) { linksComplete = false; break; }
+          } catch { /* Invalid destinations are not navigable. */ }
+        }
+      }
+      if ('childNodes' in node) for (let i = node.childNodes.length - 1; i >= 0; i--)
+        pending.push(node.childNodes[i]);
+    }
+  }
+  return { anchors: ids, allAnchors: allIds, linksComplete };
 }
 
 async function readHtml(res: Response) {
@@ -240,6 +265,34 @@ function* htmlTags(html: string, deadline?: number): Generator<HtmlTag> {
   }
 }
 
+function xmlNavigationLinks(html: string, documentUrl: URL, deadline: number | undefined,
+  onLink: (url: URL) => boolean) {
+  let base = new URL(documentUrl);
+  let baseSelected = false;
+  const open: string[] = [];
+  for (const tag of htmlTags(html, deadline)) {
+    if (tag.closing) {
+      const index = open.lastIndexOf(localName(tag.name));
+      if (index >= 0) open.length = index;
+      continue;
+    }
+    if (tag.name === 'base' && !baseSelected && open.includes('head') && tag.attrs.has('href')) {
+      try { base = new URL(decodeXmlEntities(tag.attrs.get('href')!), documentUrl); baseSelected = true; }
+      catch { /* Invalid base URLs are ignored. */ }
+    }
+    if (!tag.selfClosing && !VOID_ELEMENTS.has(localName(tag.name))) open.push(localName(tag.name));
+  }
+  for (const tag of htmlTags(html, deadline)) {
+    if (tag.closing || (tag.name !== 'a' && tag.name !== 'area')) continue;
+    const href = tag.attrs.get('href');
+    if (href === undefined) continue;
+    try {
+      if (!onLink(new URL(decodeXmlEntities(href), base))) return false;
+    } catch { /* Invalid destinations are not navigable. */ }
+  }
+  return true;
+}
+
 function encodableAnchorId(id: string) {
   if (id.length > MAX_ANCHOR_ID_LENGTH || id.includes('\uFFFD')) return false;
   try { encodeURIComponent(id); return true; } catch { return false; }
@@ -259,7 +312,8 @@ export type CheckPolicy = {
   verifyTopAnchor?: boolean;
   signal?: AbortSignal;
   beforeRequest?: (url: URL) => boolean | Promise<boolean>;
-  onDocumentLinks?: (documentUrl: URL, links: URL[]) => void;
+  onDocumentLinks?: (documentUrl: URL, link: URL) => boolean;
+  onDocumentLinkLimit?: () => void;
   onDocumentResponse?: (documentUrl: URL, contentType: string, status: number) => void;
   deadline?: number;
 };
@@ -330,10 +384,15 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
               return all('broken', 'matched configured error page marker');
             const xml = /^application\/xhtml\+xml(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '');
             let parsed: ReturnType<typeof staticDocument> | undefined;
-            if (policy.onDocumentLinks || (!xml && policy.anchorSink))
-              parsed = staticDocument(body, policy.anchorMode === 'all' ? 'all' : 'headings', true, policy.deadline);
+            if (!xml && (policy.onDocumentLinks || policy.anchorSink)) {
+              const documentUrl = new URL(current);
+              parsed = staticDocument(body, policy.anchorMode === 'all' ? 'all' : 'headings',
+                Boolean(policy.onDocumentLinks || policy.anchorSink), policy.deadline, documentUrl,
+                policy.onDocumentLinks ? link => policy.onDocumentLinks!(documentUrl, link) : undefined);
+              if (!parsed.linksComplete) policy.onDocumentLinkLimit?.();
+            }
             if (needsIds) ids = xml ? anchorIds(body, 'all', true, policy.deadline) :
-              parsed?.anchors ?? anchorIds(body, 'all', false, policy.deadline);
+              parsed?.allAnchors ?? anchorIds(body, 'all', false, policy.deadline);
             if (policy.anchorSink) {
               const discovered = xml ? anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings', true, policy.deadline) :
                 parsed?.anchors ?? anchorIds(body, policy.anchorMode === 'all' ? 'all' : 'headings', false, policy.deadline);
@@ -349,16 +408,10 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
               }
               if (policy.anchorFindingSink && overrideHash !== undefined && !ids) ids = anchorIds(body, 'all', false, policy.deadline);
             }
-            if (policy.onDocumentLinks && parsed) {
-              let base = new URL(current);
-              for (const href of parsed.baseHrefs) {
-                try { base = new URL(href, current); break; } catch { /* Invalid base URLs are ignored. */ }
-              }
-              const links: URL[] = [];
-              for (const href of parsed.links) {
-                try { links.push(new URL(href, base)); } catch { /* Invalid destinations are not navigable. */ }
-              }
-              policy.onDocumentLinks(new URL(current), links);
+            if (xml && policy.onDocumentLinks) {
+              const documentUrl = new URL(current);
+              if (!xmlNavigationLinks(body, documentUrl, policy.deadline,
+                link => policy.onDocumentLinks!(documentUrl, link))) policy.onDocumentLinkLimit?.();
             }
           } catch (error) {
             if (policy.errorPageMarker) throw error;

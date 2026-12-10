@@ -146,6 +146,21 @@ test('ignores blank robots sitemap directives and falls back to /sitemap.xml', a
   assert.deepEqual(calls,['/robots.txt','/sitemap.xml']);
 });
 
+test('a missing optional sitemap probe does not make filtered-empty inventory partial', async () => {
+  const found=await discoverSitemap(origin,{...defaults,allowEmpty:true,includePaths:['/docs/*']},
+    async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+      const url=new URL(input);
+      if(url.pathname==='/robots.txt') return response('Sitemap: /declared.xml');
+      if(url.pathname==='/declared.xml') return response(
+        '<urlset><url><loc>https://docs.example/outside-scope</loc></url></urlset>');
+      return response('',404);
+    });
+  assert.equal(found.sitemapStatus,'empty');
+  assert.equal(found.coverage,'complete');
+  assert.equal(found.pages,0);
+  assert.ok(!found.warnings.join(' ').includes('/sitemap.xml could not be read'));
+});
+
 test('falls back when every declared robots sitemap URL is rejected', async () => {
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input);

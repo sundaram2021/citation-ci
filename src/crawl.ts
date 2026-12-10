@@ -22,7 +22,7 @@ type CrawlOptions = Pick<SitemapOptions, 'maxPages' | 'maxTotalAnchors' | 'maxDe
   };
 type Inspector = (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
   anchorFindings: Map<string, Finding>, onAnchorFailure: () => void, onInvalidAnchor: () => void,
-  discoveredLinks: Set<string>, beforeRequest: (url: URL) => Promise<boolean>,
+  onLinkLimit: () => void, discoveredLinks: Set<string>, beforeRequest: (url: URL) => Promise<boolean>,
   onDocumentResponse: (url: URL, contentType: string, status: number) => void) => Promise<Finding>;
 
 async function boundedBody(response: Response) {
@@ -256,10 +256,10 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
       const knownLinks = links.get(item.url.href);
       if (knownLinks) return { ...item, scope, known: true, found: new Set<string>(), anchorFindings: new Map<string, Finding>(),
         result: baseline.get(item.url.href), outlinks: knownLinks, anchorLimit: false, anchorFailure: false,
-        invalidAnchor: false, documentResponse: undefined };
+        invalidAnchor: false, linkLimit: false, documentResponse: undefined };
       if (!remainingInspections) return { ...item, scope, known: false, found: new Set<string>(), anchorFindings: new Map<string, Finding>(),
         result: undefined, outlinks: [], anchorLimit: false, anchorFailure: false, invalidAnchor: false,
-        documentResponse: undefined };
+        linkLimit: false, documentResponse: undefined };
       remainingInspections--;
       inspected++;
       const found = new Set<string>();
@@ -268,6 +268,7 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
       let anchorLimit = false;
       let anchorFailure = false;
       let invalidAnchor = false;
+      let linkLimit = false;
       let documentResponse: { isHtml: boolean; status: number } | undefined;
       const beforeRequest = async (target: URL) => {
         if (!sameOriginUrl(target, origin)) return false;
@@ -295,14 +296,14 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
       };
       const remaining = deadline - Date.now();
       if (remaining <= 0) return { ...item, scope, known: false, found, anchorFindings, result: undefined, outlinks: [],
-        anchorLimit, anchorFailure, invalidAnchor, documentResponse: undefined };
+        anchorLimit, anchorFailure, invalidAnchor, linkLimit, documentResponse: undefined };
       const result = await inspect(item.url, found, AbortSignal.timeout(Math.min(options.requestTimeout, remaining)),
         () => { anchorLimit = true; }, anchorFindings, () => { anchorFailure = true; }, () => { invalidAnchor = true; },
-        outlinks, beforeRequest, (_documentUrl, contentType, status) => {
+        () => { linkLimit = true; }, outlinks, beforeRequest, (_documentUrl, contentType, status) => {
           documentResponse = { isHtml: /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(contentType), status };
         });
       return { ...item, scope, known: false, found, anchorFindings, result, outlinks: [...outlinks],
-        anchorLimit, anchorFailure, invalidAnchor, documentResponse };
+        anchorLimit, anchorFailure, invalidAnchor, linkLimit, documentResponse };
     }));
 
     if (Date.now() >= deadline) {
@@ -310,6 +311,10 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
       warnings.warn('discovery deadline reached while crawling production pages');
     }
     for (const item of results) {
+      if (item.linkLimit) {
+        coverage = 'partial';
+        if (!linkLimitReported) { warnings.warn('per-document discovered HTML link inventory limit reached'); linkLimitReported = true; }
+      }
       if (!item.known) {
         if (!item.result) {
           coverage = 'partial';
@@ -383,6 +388,7 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
         destination.hash = '';
         const scope = pathInCrawlScope(destination.pathname, options.includePaths, includeMatchers, excludeMatchers, seedPaths);
         if (!scope.traversable) continue;
+        if (scheduled.has(destination.href)) continue;
         const allowed = robotAllowed(destination);
         if (!robotsPolicy || allowed !== true) {
           if (allowed === false && !robotsPolicy?.denyAll) block(destination);

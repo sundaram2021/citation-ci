@@ -90,8 +90,13 @@ async function main() {
     };
     const inspectProduction = async (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
       anchorFindings: Map<string, Finding>, onAnchorFailure: () => void, onInvalidAnchor: () => void,
+      onLinkLimit: () => void,
       discoveredLinks?: Set<string>, beforeRequest?: (url: URL) => Promise<boolean>,
       onDocumentResponse?: (url: URL, contentType: string, status: number) => void) => {
+      let documentLinkCount = 0;
+      let documentLinkLength = 0;
+      const maxDocumentLinks = Math.ceil(100000 / concurrency);
+      const maxDocumentLinkLength = Math.ceil(8 * 1024 * 1024 / concurrency);
       const requestAllowed = async (target: URL) => {
         if (beforeRequest && !await beforeRequest(target)) return false;
         return true;
@@ -105,9 +110,18 @@ async function main() {
         anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal,
         beforeRequest: requestAllowed,
         onDocumentResponse,
+        onDocumentLinkLimit: onLinkLimit,
         deadline,
-        ...(discoveredLinks ? { onDocumentLinks: (_documentUrl, found) => {
-          for (const link of found) discoveredLinks.add(link.href);
+        ...(discoveredLinks ? { onDocumentLinks: (_documentUrl, link) => {
+          if (!['http:', 'https:'].includes(link.protocol) || link.origin !== production.origin ||
+              link.username || link.password || link.href.length > 8192) return true;
+          if (discoveredLinks.has(link.href)) return true;
+          if (documentLinkCount >= maxDocumentLinks || documentLinkLength + link.href.length > maxDocumentLinkLength)
+            return false;
+          discoveredLinks.add(link.href);
+          documentLinkCount++;
+          documentLinkLength += link.href.length;
+          return true;
         } } : {})
       });
       return finding;

@@ -46,6 +46,11 @@ test('ignores comments and empty directives, and reports malformed rules',()=>{
   assert.equal(robotsAllows(new URL('https://docs.example/private'),policy),true);
 });
 
+test('empty access directives terminate a robots group without adding a rule',()=>{
+  const policy=parseRobots('User-agent: citation-ci\nDisallow:\nUser-agent: *\nDisallow: /\n');
+  assert.equal(robotsAllows(new URL('https://docs.example/private'),policy),true);
+});
+
 test('bounds rules parsing and stops matching when the discovery deadline expires',()=>{
   const limited=parseRobots('User-agent: *\nDisallow: /'+'x'.repeat(70000));
   assert.equal(limited.denyAll,true);

@@ -21,6 +21,7 @@ before(async () => {
       case '/blocked': return res.writeHead(403).end();
       case '/docs/explicit': return res.writeHead(302, {location:'/docs#okay'}).end();
       case '/docs/indirect': return res.writeHead(302, {location:'/docs/intro#okay'}).end();
+      case '/redirect-non-heading': return res.writeHead(302, {location:'/non-heading#target'}).end();
       case '/docs/intro': return res.writeHead(308, {location:'/docs'}).end();
       case '/home': return res.writeHead(301, {location:'/'}).end();
       case '/move': return res.writeHead(308, {location:'/docs'}).end();
@@ -31,6 +32,7 @@ before(async () => {
         '<!-- <a id="fake"> --><h1 id="okay">Docs</h1><a name="a&amp;b"></a>');
     }
   });
+
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   origin = site('http://127.0.0.1:' + server.address().port);
 });
@@ -44,6 +46,37 @@ for (const [path, state] of [
 ]) {
   test('inspect ' + path, async () => assert.equal((await inspect(new URL(path, origin), origin)).state, state));
 }
+test('production discovery validates redirect fragments against non-heading IDs', async t => {
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    if (url.pathname === '/redirect-non-heading')
+      return new Response(null, {status:302, headers:{location:'/non-heading#target'}});
+    return new Response('<div id="target">Target</div>', {headers:{'content-type':'text/html'}});
+  });
+  const [finding] = await inspectDocument([new URL('/redirect-non-heading', origin)], origin, {
+    anchorSink:new Set(), anchorMode:'headings', onDocumentLinks:()=>true
+  });
+  assert.equal(finding.state, 'ok');
+  assert.equal(verdict(finding, {state:'broken', detail:'missing HTML anchor'}), 'regression');
+});
+
+test('bounds link resolution and reports when the caller stops consuming links', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    '<a href="/one">one</a><a href="/two">two</a><a href="/three">three</a>',
+    {headers:{'content-type':'text/html'}}));
+  const links = [];
+  let linkLimit = 0;
+  await inspectDocument([new URL('/links', origin)], origin, {
+    onDocumentLinks:(_documentUrl, link)=>{
+      if (links.length === 2) return false;
+      links.push(link.pathname);
+      return true;
+    },
+    onDocumentLinkLimit:()=>{ linkLimit++; }
+  });
+  assert.deepEqual(links, ['/one', '/two']);
+  assert.equal(linkLimit, 1);
+});
 for (const status of [204, 205]) {
   test(`HTTP ${status} on preview regresses a working document`, async t => {
     const url = new URL('/docs', origin);
@@ -161,6 +194,17 @@ test('self-closing scripts and namespaced headings keep XHTML anchors', async t 
   const sink = new Set();
   await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
   assert.deepEqual([...sink], ['ns', 'after']);
+});
+
+test('XHTML self-closing scripts do not hide later navigation links', async t => {
+  const body='<html xmlns="http://www.w3.org/1999/xhtml"><head><script src="a.js"/></head>' +
+    '<body><a href="/docs/visible">Visible</a></body></html>';
+  t.mock.method(globalThis,'fetch',async()=>new Response(body,{headers:{'content-type':'application/xhtml+xml'}}));
+  const links=[];
+  await inspectDocument([new URL('/guide',origin)],origin,{
+    onDocumentLinks:(_documentUrl,link)=>{links.push(link.href);return true;}
+  });
+  assert.deepEqual(links,[new URL('/docs/visible',origin).href]);
 });
 
 test('prefixed XHTML scripts and script strings keep later headings', async t => {

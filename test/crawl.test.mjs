@@ -28,13 +28,13 @@ async function fixture(t, routes) {
 }
 
 function inspector(origin) {
-  return async(url,anchorSink,signal,onAnchorLimit,anchorFindings,onAnchorFailure,onInvalidAnchor,discoveredLinks,beforeRequest,onDocumentResponse)=>{
+  return async(url,anchorSink,signal,onAnchorLimit,anchorFindings,onAnchorFailure,onInvalidAnchor,onLinkLimit,discoveredLinks,beforeRequest,onDocumentResponse)=>{
     const [finding]=await inspectDocument([url],origin,{
       signal,anchorSink,anchorFindingSink:anchorFindings,anchorMode:'all',maxAnchors:100,
-      onAnchorLimit,onAnchorFailure,onInvalidAnchor,beforeRequest,
+      onAnchorLimit,onAnchorFailure,onInvalidAnchor,onDocumentLinkLimit:onLinkLimit,beforeRequest,
       onDocumentResponse,
       headers:{'user-agent':'Citation-CI/1.0'},
-      onDocumentLinks:(_documentUrl,links)=>{ for(const link of links) discoveredLinks.add(link.href); }
+      onDocumentLinks:(_documentUrl,link)=>{ discoveredLinks.add(link.href); return true; }
     });
     return finding;
   };
@@ -97,6 +97,33 @@ test('traverses wildcard-prefix paths to reach included nested routes',async t=>
   assert.deepEqual(result.citations.filter(citation=>!citation.url.hash).map(citation=>citation.url.pathname),['/docs/topic/api']);
   assert.ok(requests.includes('/docs/topic'));
   assert.ok(requests.includes('/docs/topic/api'));
+});
+
+test('traverses intermediate paths for mid-segment wildcard includes',async t=>{
+  const {origin,requests}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {status:404,contentType:'text/plain'};
+    if(url==='/') return {body:'<a href="/docs/v2">v2</a>'};
+    if(url==='/docs/v2') return {body:'<a href="/docs/v2/api">api</a>'};
+    if(url==='/docs/v2/api') return {body:'<h1 id="api">API</h1>'};
+    return undefined;
+  });
+  const result=await discoverCrawl(origin,options(origin,{includePaths:['/docs/v*/api']}),inspector(origin));
+  assert.deepEqual(result.citations.filter(citation=>!citation.url.hash).map(citation=>citation.url.pathname),['/docs/v2/api']);
+  assert.ok(requests.includes('/docs/v2'));
+  assert.ok(requests.includes('/docs/v2/api'));
+});
+
+test('cycles at the maximum crawl depth do not make coverage partial',async t=>{
+  const {origin,requests}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {status:404,contentType:'text/plain'};
+    if(url==='/') return {body:'<a href="/docs">docs</a>'};
+    if(url==='/docs') return {body:'<a href="/">home</a><a href="/docs">self</a>'};
+    return undefined;
+  });
+  const result=await discoverCrawl(origin,options(origin,{maxDepth:1}),inspector(origin));
+  assert.equal(result.coverage,'complete');
+  assert.ok(requests.includes('/docs'));
+  assert.equal(requests.filter(path=>path==='/').length,1);
 });
 
 test('enforces crawl depth, page inspection and query-variant budgets',async t=>{

@@ -51,7 +51,7 @@ export function pathInCrawlScope(path: string, includes: string[], includeMatche
     const literal = wildcard < 0 ? pattern : pattern.slice(0, wildcard);
     const prefix = literal.endsWith('/') ? literal.slice(0, -1) || '/' : literal;
     return path === prefix || prefix.startsWith(path.endsWith('/') ? path : path + '/') ||
-      (wildcard >= 0 && path.startsWith(prefix === '/' ? '/' : prefix + '/'));
+      (wildcard >= 0 && path.startsWith(prefix));
   });
   return { eligible: false, traversable: corridor };
 }
