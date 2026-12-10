@@ -1,13 +1,16 @@
 import { parseArgs } from 'node:util';
 import { appendFile, writeFile } from 'node:fs/promises';
-import { inspectDocument, site, verdict } from './check.ts';
+import { BLOCKED_DETAIL, inspectDocument, site, verdict } from './check.ts';
 import { inventory } from './inventory.ts';
 import { discover } from './discover.ts';
 import { previewForCommit } from './vercel.ts';
 import { discoverSitemap } from './sitemap.ts';
+import { discoverCrawl } from './crawl.ts';
+import { compilePathMatchers, pathInCrawlScope } from './path-filter.ts';
+import type { SitemapResult } from './sitemap.ts';
 import type { Finding, Source } from './check.ts';
 
-const usage = 'node src/cli.ts --production ORIGIN (--preview ORIGIN | --vercel-project ID --commit SHA) (--file citations.csv | --source-repo OWNER/REPO [--source-path PATH] | --auto-discover) [--anchors none|headings|all] [--max-pages NUMBER] [--concurrency NUMBER] [--include-path GLOB] [--exclude-path GLOB] [--json]';
+const usage = 'node src/cli.ts --production ORIGIN (--preview ORIGIN | --vercel-project ID --commit SHA) (--file citations.csv | --source-repo OWNER/REPO [--source-path PATH] | --auto-discover [--discovery-mode auto|sitemap|crawl]) [--anchors none|headings|all] [--max-pages NUMBER] [--concurrency NUMBER] [--include-path GLOB] [--exclude-path GLOB] [--json]';
 
 function boundedInteger(value: string | undefined, fallback: number, name: string, min: number, max: number) {
   if (value === undefined) return fallback;
@@ -40,7 +43,7 @@ async function main() {
     production: { type: 'string' }, preview: { type: 'string' }, file: { type: 'string' },
     'source-repo': {type:'string'}, 'source-path': {type:'string'}, 'vercel-project': {type:'string'}, commit: {type:'string'},
     'parent-moves': { type: 'string' }, 'error-page-marker': { type: 'string' },
-    'auto-discover': { type: 'boolean' }, anchors: { type: 'string' },
+    'auto-discover': { type: 'boolean' }, 'discovery-mode': { type: 'string' }, anchors: { type: 'string' },
     'include-path': { type: 'string', multiple: true }, 'exclude-path': { type: 'string', multiple: true },
     'max-pages': { type: 'string' }, 'max-anchors-per-page': { type: 'string' }, 'max-depth': { type: 'string' }, 'concurrency': {type:'string'},
     'request-timeout': { type: 'string' }, 'discovery-timeout': { type: 'string' },
@@ -52,7 +55,9 @@ async function main() {
       !!values.preview === !!values['vercel-project'] || !!values['vercel-project'] !== !!values.commit) throw new Error(usage);
   const anchors = values.anchors ?? 'headings';
   if (!['none', 'headings', 'all'].includes(anchors)) throw new Error('--anchors must be none, headings, or all');
-  if (!values['auto-discover'] && (values.anchors !== undefined || values['include-path'] || values['exclude-path'] ||
+  const discoveryMode = values['discovery-mode'] ?? 'auto';
+  if (!['auto', 'sitemap', 'crawl'].includes(discoveryMode)) throw new Error('--discovery-mode must be auto, sitemap, or crawl');
+  if (!values['auto-discover'] && (values['discovery-mode'] !== undefined || values.anchors !== undefined || values['include-path'] || values['exclude-path'] ||
       values['max-pages'] || values['max-anchors-per-page'] || values['max-depth'] || values.concurrency || values['request-timeout'] || values['discovery-timeout']))
     throw new Error('Automatic discovery options require --auto-discover');
   const maxPages = boundedInteger(values['max-pages'], 1000, 'max-pages', 1, 10000);
@@ -75,23 +80,85 @@ async function main() {
   };
   let citations = values.file ? await inventory(production, values.file) : values['source-repo'] ?
     await discover(production, values['source-repo'], values['source-path']) : [];
-  let autoDiscovery: Awaited<ReturnType<typeof discoverSitemap>> | undefined;
+  let autoDiscovery: (SitemapResult & { method: 'sitemap' | 'crawl' | 'combined'; fallbackReason?: string; robotsBlocked: number }) | undefined;
   if (values['auto-discover']) {
-    try {
-      autoDiscovery = await discoverSitemap(production, {
-        maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
-        includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? []
-      }, async (url, anchorSink, signal, onAnchorLimit, anchorFindings, onAnchorFailure, onInvalidAnchor) => {
-        const [finding] = await inspectDocument([url], production, {
-          ...policy, anchorSink: anchors === 'none' ? undefined : anchorSink,
-          anchorFindingSink: anchors === 'none' ? undefined : anchorFindings,
-          onAnchorLimit, onAnchorFailure, onInvalidAnchor, anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal
-        });
-        return finding;
+    const deadline = Date.now() + discoveryTimeout;
+    const requestBudget = { remaining: maxPages + 2000 };
+    const discoveryOptions = {
+      maxPages, maxDocuments: 1000, maxTotalAnchors: 100000, maxDepth, concurrency, requestTimeout, discoveryTimeout,
+      deadline, requestBudget, includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? [],
+      anchors: anchors as 'none' | 'headings' | 'all', maxAnchorsPerPage: maxAnchors, errorPageMarker: policy.errorPageMarker
+    };
+    const includeMatchers = compilePathMatchers(discoveryOptions.includePaths, 'include');
+    const excludeMatchers = compilePathMatchers(discoveryOptions.excludePaths, 'exclude');
+    const crawlSeedPaths = new Set(['/']);
+    const inspectProduction = async (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
+      anchorFindings: Map<string, Finding>, onAnchorFailure: () => void, onInvalidAnchor: () => void,
+      onLinkLimit: () => void,
+      discoveredLinks?: Set<string>, beforeRequest?: (url: URL) => Promise<boolean>,
+      onDocumentResponse?: (url: URL, contentType: string, status: number) => void) => {
+      let documentLinkCount = 0;
+      let documentLinkLength = 0;
+      const maxDocumentLinks = Math.ceil(100000 / concurrency);
+      const maxDocumentLinkLength = Math.ceil(8 * 1024 * 1024 / concurrency);
+      const requestAllowed = async (target: URL) => {
+        if (beforeRequest && !await beforeRequest(target)) return false;
+        return true;
+      };
+      const [finding] = await inspectDocument([url], production, {
+        ...policy,
+        headers: { 'user-agent': 'Citation-CI/1.0' },
+        anchorSink: anchors === 'none' ? undefined : anchorSink,
+        anchorFindingSink: anchors === 'none' ? undefined : anchorFindings,
+        onAnchorLimit, onAnchorFailure, onInvalidAnchor,
+        anchorMode: anchors === 'all' ? 'all' : 'headings', maxAnchors, signal,
+        beforeRequest: requestAllowed,
+        onDocumentResponse,
+        onDocumentLinkLimit: onLinkLimit,
+        deadline,
+        ...(discoveredLinks ? { onDocumentLinks: (_documentUrl, link) => {
+          const target = new URL(link);
+          target.hash = '';
+          if (!['http:', 'https:'].includes(target.protocol) || target.origin !== production.origin ||
+              target.username || target.password) return true;
+          // Out-of-scope links are never crawled, so they must not exhaust the per-document budget.
+          if (!pathInCrawlScope(target.pathname, discoveryOptions.includePaths, includeMatchers,
+            excludeMatchers, crawlSeedPaths).traversable) return true;
+          if (target.href.length > 8192) {
+            onLinkLimit();
+            return true;
+          }
+          if (discoveredLinks.has(target.href)) return true;
+          if (documentLinkCount >= maxDocumentLinks || documentLinkLength + target.href.length > maxDocumentLinkLength)
+            return false;
+          discoveredLinks.add(target.href);
+          documentLinkCount++;
+          documentLinkLength += target.href.length;
+          return true;
+        } } : {})
       });
+      return finding;
+    };
+    try {
+      if (discoveryMode === 'crawl') {
+        autoDiscovery = await discoverCrawl(production, discoveryOptions, inspectProduction);
+      } else {
+        const sitemap = await discoverSitemap(production, {
+          ...discoveryOptions, allowEmpty: discoveryMode === 'auto', collectLinks: discoveryMode === 'auto'
+        }, inspectProduction);
+        if (discoveryMode === 'sitemap' || sitemap.sitemapStatus === 'usable') {
+          autoDiscovery = { ...sitemap, method: 'sitemap' };
+        } else {
+          autoDiscovery = await discoverCrawl(production, discoveryOptions, inspectProduction, sitemap);
+        }
+      }
     } catch (error) {
       if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'discovery-complete=false\n');
       throw error;
+    }
+    if (requestBudget.remaining < 0 && !autoDiscovery.warnings.some(warning => /request limit/.test(warning))) {
+      autoDiscovery.coverage = 'partial';
+      if (autoDiscovery.warnings.length < 50) autoDiscovery.warnings.push('aggregate discovery request limit reached');
     }
     citations = autoDiscovery.citations;
   }
@@ -109,8 +176,11 @@ async function main() {
   async function worker() {
     for (const indexes of pending) {
       const urls = indexes.map(i => citations[i].url);
-      const missingProductionBaselines = Boolean(autoDiscovery && indexes.every(i =>
-        !autoDiscovery!.baseline.has(citations[i].url.href)));
+      // A policy-blocked baseline was never compared, so it must not report comparison-complete.
+      const missingProductionBaselines = Boolean(autoDiscovery && indexes.every(i => {
+        const baselineFinding = autoDiscovery!.baseline.get(citations[i].url.href);
+        return !baselineFinding || baselineFinding.detail === BLOCKED_DETAIL;
+      }));
       let previewFindings: Promise<Finding[]>;
       if (missingProductionBaselines) {
         previewFindings = Promise.resolve(indexes.map(() => ({
@@ -140,15 +210,20 @@ async function main() {
   const regressions = rows.filter(row => row.verdict === 'regression').length;
   const unknown = rows.filter(row => row.verdict === 'inconclusive').length;
   const summary = rows.length + ' checked, ' + regressions + ' new regression' + (regressions === 1 ? '' : 's') + ', ' + unknown + ' inconclusive' +
-    (autoDiscovery ? `; sitemap discovery: ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors (${autoDiscovery.coverage})` : '');
+    (autoDiscovery ? `; ${autoDiscovery.method} discovery: ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors (${autoDiscovery.coverage})` : '');
   const lines = rows.map(row => ('[' + row.verdict + ']' + '  ' + row.path + '  | live: ' + row.production +
     '  | preview: ' + row.preview + '  | citations: ' + row.count + ' ' + row.engines.join(', ') +
     (row.sources?.length ? ' | published in: '+row.sources[0].permalink : '')).trimEnd().replace(/[\u0000-\u001f\u007f]/g, ' '));
-  const discoveryLines = autoDiscovery ? `\nDiscovery: sitemap, ${autoDiscovery.sitemapDocuments} sitemap documents, ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors, ${autoDiscovery.coverage} coverage` +
+  const discoveryLines = autoDiscovery ? `\nDiscovery: ${autoDiscovery.method}, sitemap ${autoDiscovery.sitemapStatus}, ${autoDiscovery.sitemapDocuments} sitemap documents, ${autoDiscovery.pages} pages discovered, ${autoDiscovery.inspected} pages inspected, ${autoDiscovery.anchors} anchors, ${autoDiscovery.coverage} coverage within configured scope (not exhaustive)` +
+    (autoDiscovery.robotsBlocked ? `, ${autoDiscovery.robotsBlocked} robots-blocked destinations` : '') +
+    (autoDiscovery.fallbackReason ? `, fallback: ${autoDiscovery.fallbackReason}` : '') +
     (autoDiscovery.warnings.length ? '\nWarnings: ' + autoDiscovery.warnings.join('; ') : '') : '';
   const report = 'Citation CI: ' + summary + discoveryLines + '\n' + lines.join('\n');
-  const discoveryReport = autoDiscovery ? { method: 'sitemap', sitemapDocuments: autoDiscovery.sitemapDocuments,
-    pages: autoDiscovery.pages, anchors: autoDiscovery.anchors, coverage: autoDiscovery.coverage, warnings: autoDiscovery.warnings } : undefined;
+  const discoveryReport = autoDiscovery ? { method: autoDiscovery.method, sitemapDocuments: autoDiscovery.sitemapDocuments,
+    pages: autoDiscovery.pages, inspected: autoDiscovery.inspected, anchors: autoDiscovery.anchors,
+    coverage: autoDiscovery.coverage, coverageScope: 'configured', sitemapStatus: autoDiscovery.sitemapStatus,
+    robotsBlocked: autoDiscovery.robotsBlocked,
+    ...(autoDiscovery.fallbackReason ? { fallbackReason: autoDiscovery.fallbackReason } : {}), warnings: autoDiscovery.warnings } : undefined;
   if (autoDiscovery?.warnings.length) console.error('Discovery warnings: ' + autoDiscovery.warnings.join('; '));
   console.log(values.json ? JSON.stringify({ summary, discovery: discoveryReport, rows }, null, 2) : report);
   if (process.env.GITHUB_STEP_SUMMARY) {
@@ -159,7 +234,9 @@ async function main() {
     const summaryLimit = 100000;
     const warningText = autoDiscovery?.warnings.join('; ') ?? '';
     const warningSummary = warningText.length > 500 ? warningText.slice(0, 500) + '… [truncated; full diagnostics in workflow log]' : warningText;
-    const summaryDiscoveryLines = autoDiscovery ? `\nDiscovery: sitemap, ${autoDiscovery.sitemapDocuments} sitemap documents, ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors, ${autoDiscovery.coverage} coverage` +
+    const summaryDiscoveryLines = autoDiscovery ? `\nDiscovery: ${autoDiscovery.method}, sitemap ${autoDiscovery.sitemapStatus}, ${autoDiscovery.sitemapDocuments} sitemap documents, ${autoDiscovery.pages} pages discovered, ${autoDiscovery.inspected} pages inspected, ${autoDiscovery.anchors} anchors, ${autoDiscovery.coverage} coverage within configured scope (not exhaustive)` +
+      (autoDiscovery.robotsBlocked ? `, ${autoDiscovery.robotsBlocked} robots-blocked destinations` : '') +
+      (autoDiscovery.fallbackReason ? `, fallback: ${autoDiscovery.fallbackReason}` : '') +
       (warningText ? `\nWarnings (${autoDiscovery.warnings.length}):\n<pre><code>${escape(warningSummary)}</code></pre>` : '') : '';
     let report = '## Citation CI\n\n' + summary + summaryDiscoveryLines.replaceAll('\n', '\n\n') + '\n\n';
     if (report.length > summaryLimit - (findings.length ? 16384 : notice.length))

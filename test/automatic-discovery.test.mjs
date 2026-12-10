@@ -5,9 +5,14 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
-const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false, discoveryFails = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false, discoveryFails = false, crawlScenario = false, fragmentStorm = false, overlongCrawlLink = false) => {
   const productionBody = topAnchor ? "'<h1 id=\"top\">Top</h1>'" : oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const sitemapPaths = summaryStorm ? "Array.from({length:35},(_,i)=>'/missing-'+i+'.xml?noise='+'w'.repeat(7000))" : JSON.stringify(deadlineScenario ? ['/slow','/docs/guide'] : ['/docs/guide']);
+  const crawlHomeBody = fragmentStorm ?
+    `'<h1 id="home">Home</h1>'+Array.from({length:25000},(_,i)=>'<a href="/docs/crawled#fragment-'+i+'">fragment</a>').join('')+'<a href="/docs/crawled">final link</a>'` :
+    overlongCrawlLink ?
+    `'<h1 id="home">Home</h1><a href="/docs/crawled?'+ 'x'.repeat(8200) +'">Long link</a>'` :
+    `'<h1 id="home">Home</h1><a href="/docs/crawled">Docs</a>'`;
   const slowRoute = deadlineScenario ? `
       if(url.origin===productionOrigin&&url.pathname==='/slow') return new Promise((_resolve,reject)=>{
         const timer=setTimeout(()=>reject(new Error('slow fixture did not time out')),2000);
@@ -17,9 +22,11 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
   const transport = `import {createServer} from 'node:http';
     let deadlineExpired=false;
     let deadlineChecksAfterSitemap=0;
+    const hits=[];
     const originalDateNow=Date.now;
     Date.now=()=>originalDateNow()+(deadlineExpired&&++deadlineChecksAfterSitemap>=8?2000:0);
     const productionServer=createServer((req,res)=>{
+      if(req.url==='/robots.txt'||req.url==='/sitemap.xml'||req.url==='/real-sitemap.xml') hits.push('sitemap '+req.url);
       if(req.url==='/robots.txt') return res.writeHead(404).end();
       if(req.url==='/sitemap.xml') { if(${discoveryFails}) return res.writeHead(404).end(); res.writeHead(200,{'content-type':'application/xml'}); if(${deadlineBeforeFirstPage}) deadlineExpired=true; res.end(sitemapBody); return; }
       if(${summaryStorm}&&req.url==='/real-sitemap.xml') { res.writeHead(200,{'content-type':'application/xml'}); res.end(realSitemapBody); return; }
@@ -30,15 +37,20 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
     const productionOrigin='http://127.0.0.1:'+productionServer.address().port;
     const previewOrigin='https://preview.test';
     const sitemapPaths=${sitemapPaths};
+    const crawlHomeBody=${crawlHomeBody};
     const realSitemapBody='<urlset><url><loc>'+productionOrigin+'/docs/guide</loc></url></urlset>';
     const sitemapBody=${summaryStorm ? "'<sitemapindex><sitemap><loc>'+productionOrigin+'/real-sitemap.xml</loc></sitemap>'+sitemapPaths.map(path=>'<sitemap><loc>'+productionOrigin+path+'</loc></sitemap>').join('')+'</sitemapindex>'" : "'<urlset>'+sitemapPaths.map(path=>'<url><loc>'+productionOrigin+path+'</loc></url>').join('')+'</urlset>'"};
     process.argv[process.argv.indexOf('--production')+1]=productionOrigin;
     process.argv[process.argv.indexOf('--preview')+1]=previewOrigin;
-    const hits=[];
     globalThis.fetch=async (input,options={})=>{
       const url=new URL(input);
       hits.push((url.origin===productionOrigin?'https://docs.test':url.origin===previewOrigin?'https://preview.test':url.origin)+url.pathname);
       ${slowRoute}
+      if(${crawlScenario}&&url.origin===productionOrigin&&url.pathname==='/robots.txt') return new Response('',{status:404});
+      if(${crawlScenario}&&url.origin===productionOrigin&&url.pathname==='/') return new Response(${crawlHomeBody},{headers:{'content-type':'text/html'}});
+      if(${crawlScenario}&&url.origin===productionOrigin&&url.pathname==='/docs/crawled') return new Response('<h1 id="guide">Guide</h1>',{headers:{'content-type':'text/html'}});
+      if(${crawlScenario}&&url.origin===previewOrigin&&url.pathname==='/') return new Response('<h1 id="home">Home</h1>',{headers:{'content-type':'text/html'}});
+      if(${crawlScenario}&&url.origin===previewOrigin&&url.pathname==='/docs/crawled') return new Response('',{status:404});
       if(url.origin===productionOrigin&&url.pathname==='/docs/guide') return ${parentRedirect ? "new Response(null,{status:302,headers:{location:'/docs'}})" : fragmentRedirect ? "new Response(null,{status:302,headers:{location:'/docs#api-keys'}})" : `new Response(${productionBody},{headers:{'content-type':'text/html'}})`};
       if(url.origin===productionOrigin&&url.pathname==='/docs'&&(${parentRedirect}||${fragmentRedirect})) return new Response(${fragmentRedirect ? "'<h2 id=\"api-keys\">API</h2><h2 id=\"other-section\">Other</h2>'" : "'<h2 id=\"api-keys\">API</h2>'"},{headers:{'content-type':'text/html'}});
       if(url.origin===previewOrigin&&url.pathname==='/docs/guide') return ${previewMissing||parentRedirect ? "new Response('',{status:404})" : fragmentRedirect ? "new Response('<h2 id=\"api-keys\">API</h2>',{headers:{'content-type':'text/html'}})" : topRedirect ? "new Response(null,{status:302,headers:{location:'/#%74op'}})" : topAnchor ? "new Response('<p>Preview page</p>',{headers:{'content-type':'text/html'}})" : "new Response('<h2 id=\"missing\">API</h2><div id=\"generated-widget\"></div>',{headers:{'content-type':'text/html'}})"};
@@ -67,6 +79,62 @@ test('auto discovery catches a removed heading and reuses the production page re
   assert.equal(data.rows.find(row=>row.path==='/docs/guide').verdict,'pass');
   assert.equal(hits.filter(path=>path==='https://docs.test/docs/guide').length,1);
   assert.equal(hits.filter(path=>path==='https://preview.test/docs/guide').length,1);
+  assert.ok(!hits.includes('https://docs.test/'));
+});
+
+test('auto mode falls back to bounded crawling when no sitemap inventory is usable',()=>{
+  const result=run(['--auto-discover','--json'],false,false,false,false,false,false,false,undefined,false,undefined,false,true,true);
+  assert.equal(result.status,1,result.stderr+'\n'+result.stdout);
+  const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+  const data=JSON.parse(jsonText);
+  const hits=JSON.parse(hitsLine.trim());
+  assert.equal(data.discovery.method,'crawl');
+  assert.equal(data.discovery.fallbackReason,'no usable sitemap inventory');
+  assert.equal(data.discovery.pages,2);
+  assert.equal(data.rows.find(row=>row.path==='/docs/crawled').verdict,'regression');
+  assert.equal(hits.filter(path=>path==='https://docs.test/docs/crawled').length,1);
+});
+
+test('sitemap mode never invokes the HTML crawler',()=>{
+  const result=run(['--auto-discover','--discovery-mode','sitemap','--json'],false,false,false,false,false,false,false,undefined,false,undefined,false,true,true);
+  assert.equal(result.status,2);
+  const hits=JSON.parse(result.stdout.split('\nHITS:')[1].trim());
+  assert.ok(!hits.includes('https://docs.test/'));
+  assert.ok(!hits.includes('https://docs.test/docs/crawled'));
+});
+
+test('crawl mode skips sitemap discovery and finds pages with no sitemap',()=>{
+  const result=run(['--auto-discover','--discovery-mode','crawl','--json'],false,false,false,false,false,false,false,undefined,false,undefined,false,false,true);
+  assert.equal(result.status,1,result.stderr+'\n'+result.stdout);
+  const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+  const data=JSON.parse(jsonText);
+  const hits=JSON.parse(hitsLine.trim());
+  assert.equal(data.discovery.method,'crawl');
+  assert.equal(data.discovery.sitemapDocuments,0);
+  assert.ok(!hits.includes('sitemap /sitemap.xml'));
+  assert.equal(hits.filter(path=>path==='https://docs.test/docs/crawled').length,1);
+});
+
+test('fragment-only link variants do not consume the bounded crawl-link inventory',()=>{
+  const result=run(['--auto-discover','--discovery-mode','crawl','--json'],false,false,false,false,false,false,false,
+    undefined,false,undefined,false,false,true,true);
+  assert.equal(result.status,1,result.stderr+'\n'+result.stdout.slice(0,1000));
+  const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+  const data=JSON.parse(jsonText);
+  const hits=JSON.parse(hitsLine.trim());
+  assert.equal(data.discovery.coverage,'complete');
+  assert.ok(data.rows.some(row=>row.path==='/docs/crawled'));
+  assert.equal(hits.filter(path=>path==='https://docs.test/docs/crawled').length,1);
+});
+
+test('overlong in-scope crawl links make discovery coverage partial',()=>{
+  const result=run(['--auto-discover','--discovery-mode','crawl','--json'],false,false,false,false,false,false,false,
+    undefined,false,undefined,false,false,true,false,true);
+  assert.equal(result.status,2,result.stderr+'\n'+result.stdout);
+  const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
+  assert.equal(data.discovery.coverage,'partial');
+  assert.match(data.discovery.warnings.join(' '),/per-document discovered HTML link inventory limit reached/);
+  assert.ok(!data.rows.some(row=>row.path==='/docs/crawled'));
 });
 
 test('automatic #top anchors require the discovered element to remain in preview',()=>{
@@ -214,7 +282,7 @@ test('Action exposes auto discovery and only forwards discovery defaults when en
   assert.match(action,/^  discovery-complete:/m);
   assert.match(cli,/discovery-complete=\$\{discoveryComplete\}/);
   assert.match(action,/if \[\[ "\$AUTO_DISCOVER" == true \]\]; then/m);
-  assert.match(action,/args\+\=\(--auto-discover --anchors/);
+  assert.match(action,/args\+\=\(--auto-discover --discovery-mode/);
 });
 
 test('oversized production HTML marks anchor discovery partial while preserving page status',()=>{
@@ -244,15 +312,58 @@ test('per-page anchor truncation is surfaced as incomplete automatic discovery',
   assert.equal(data.discovery.anchors,1);
 });
 
-test('writes discovery-complete=false when automatic discovery fails',async()=>{
+test('automatic discovery reports missing sitemap before falling back to crawling',async()=>{
   const outputDir=await mkdtemp(join(tmpdir(),'citation-ci-failure-'));
   try {
     const outputFile=join(outputDir,'github-output');
     const result=run(['--auto-discover','--json'],false,false,false,false,false,false,false,outputFile,false,undefined,false,true);
     assert.equal(result.status,2,result.stderr);
-    assert.match(result.stderr,/No usable same-origin sitemap/);
+    const [jsonText]=result.stdout.split('\nHITS:');
+    const data=JSON.parse(jsonText);
+    assert.equal(data.discovery.method,'crawl');
+    assert.equal(data.discovery.coverage,'partial');
+    assert.match(data.discovery.fallbackReason,/no usable sitemap inventory/);
     const output=await readFile(outputFile,'utf8');
     assert.match(output,/^discovery-complete=false$/m);
+  } finally {
+    await rm(outputDir,{recursive:true,force:true});
+  }
+});
+
+test('robots-blocked sitemap baselines never report comparison-complete',async()=>{
+  const outputDir=await mkdtemp(join(tmpdir(),'citation-ci-blocked-'));
+  try {
+    const outputFile=join(outputDir,'github-output');
+    const transport=`import {createServer} from 'node:http';
+      const hits=[];
+      let origin='';
+      const server=createServer((req,res)=>{
+        hits.push(req.url);
+        if(req.url==='/robots.txt'){res.writeHead(200,{'content-type':'text/plain'});res.end('User-agent: *\\nDisallow: /');return;}
+        if(req.url==='/sitemap.xml'){res.writeHead(200,{'content-type':'application/xml'});res.end('<urlset><url><loc>'+origin+'/</loc></url></urlset>');return;}
+        res.writeHead(404).end();
+      });
+      await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+      server.unref();
+      origin='http://127.0.0.1:'+server.address().port;
+      process.argv[process.argv.indexOf('--production')+1]=origin;
+      process.argv[process.argv.indexOf('--preview')+1]='https://preview.test';
+      globalThis.fetch=async input=>{hits.push('fetch '+new URL(input).href);throw new Error('unexpected fetch');};
+      process.on('exit',()=>process.stdout.write('\\nHITS:'+JSON.stringify(hits)+'\\n'));`;
+    const init='data:text/javascript;base64,'+Buffer.from(transport).toString('base64');
+    const result=spawnSync(process.execPath,['--import',init,'src/cli.ts','--production','http://127.0.0.1:1',
+      '--preview','http://127.0.0.1:2','--auto-discover','--json'],
+    {encoding:'utf8',env:{...process.env,GITHUB_OUTPUT:outputFile}});
+    assert.equal(result.status,2,result.stderr+'\n'+result.stdout);
+    const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+    const data=JSON.parse(jsonText);
+    const hits=JSON.parse(hitsLine.trim());
+    assert.equal(data.discovery.sitemapStatus,'usable');
+    assert.equal(data.rows.length,1);
+    assert.equal(data.rows[0].verdict,'inconclusive');
+    assert.ok(!hits.some(hit=>hit.startsWith('fetch ')),JSON.stringify(hits));
+    const output=await readFile(outputFile,'utf8');
+    assert.match(output,/^comparison-complete=false$/m);
   } finally {
     await rm(outputDir,{recursive:true,force:true});
   }

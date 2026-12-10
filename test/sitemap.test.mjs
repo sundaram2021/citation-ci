@@ -146,6 +146,35 @@ test('ignores blank robots sitemap directives and falls back to /sitemap.xml', a
   assert.deepEqual(calls,['/robots.txt','/sitemap.xml']);
 });
 
+test('a missing optional sitemap probe does not make filtered-empty inventory partial', async () => {
+  const found=await discoverSitemap(origin,{...defaults,allowEmpty:true,includePaths:['/docs/*']},
+    async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+      const url=new URL(input);
+      if(url.pathname==='/robots.txt') return response('Sitemap: /declared.xml');
+      if(url.pathname==='/declared.xml') return response(
+        '<urlset><url><loc>https://docs.example/outside-scope</loc></url></urlset>');
+      return response('',404);
+    });
+  assert.equal(found.sitemapStatus,'empty');
+  assert.equal(found.coverage,'complete');
+  assert.equal(found.pages,0);
+  assert.ok(!found.warnings.join(' ').includes('/sitemap.xml could not be read'));
+});
+
+test('sitemap queue-limit omissions remain incomplete after all queued sitemaps are missing', async () => {
+  const requests=[];
+  const found=await discoverSitemap(origin,{...defaults,maxDocuments:1,allowEmpty:true},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); requests.push(url.pathname);
+    if(url.pathname==='/robots.txt')
+      return response('Sitemap: /missing-one.xml\nSitemap: /missing-two.xml\nSitemap: /skipped.xml');
+    return response('',404);
+  });
+  assert.equal(found.sitemapDocuments,0);
+  assert.equal(found.sitemapStatus,'incomplete');
+  assert.equal(found.coverage,'partial');
+  assert.ok(!requests.includes('/skipped.xml'));
+});
+
 test('falls back when every declared robots sitemap URL is rejected', async () => {
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input);
@@ -154,6 +183,17 @@ test('falls back when every declared robots sitemap URL is rejected', async () =
     throw new Error('unexpected request '+url.href);
   });
   assert.deepEqual(found.citations.map(c=>c.url.pathname),['/fallback']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/cross-origin/);
+});
+
+test('rejected sitemap directives remain incomplete when the fallback sitemap is missing', async () => {
+  const found=await discoverSitemap(origin,{...defaults,allowEmpty:true},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: https://other.example/private.xml');
+    return response('',404);
+  });
+  assert.equal(found.sitemapStatus,'incomplete');
   assert.equal(found.coverage,'partial');
   assert.match(found.warnings.join(' '),/cross-origin/);
 });
@@ -496,6 +536,16 @@ test('caps robots.txt line processing and reports partial coverage', async () =>
   assert.equal(found.pages,1);
   assert.equal(found.coverage,'partial');
   assert.match(found.warnings.join(' '),/robots.txt line limit/);
+});
+
+test('does not classify a sitemap as unavailable when robots.txt could not be read', async () => {
+  const found=await discoverSitemap(origin,{...defaults,allowEmpty:true},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    return url.pathname==='/robots.txt'?response('',503):response('',404);
+  });
+  assert.equal(found.sitemapStatus,'incomplete');
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/robots\.txt returned HTTP 503/);
 });
 
 test('marks an invalid automatic anchor ID reported by inspection as partial coverage', async () => {

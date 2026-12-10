@@ -2,16 +2,23 @@
 
 Citation CI catches broken doc links, redirects that lose the destination, and missing anchors on preview deployments before you merge. It compares production with a preview using published GitHub Markdown or MDX links, CSV or TXT inventories, or automatically discovered sitemap pages and static HTML anchors. For links discovered in a guide, the report points to the source file and line.
 
-## Automatically discover sitemap pages
+## Automatically discover documentation pages
 
-For a public documentation site with a sitemap, discovery needs no repository token or manually maintained inventory:
+Automatic discovery needs no repository token or manually maintained inventory:
 
 ```sh
 npm run check -- --production https://docs.example.com \
   --preview https://preview.example.com --auto-discover
 ```
 
-The Action accepts the same configuration:
+By default, `auto` reads same-origin sitemap declarations from `robots.txt` and inspects a usable sitemap without crawling. If the sitemap inventory is unavailable, empty after filtering, or incomplete, Citation CI starts a bounded breadth-first crawl from `/` and combines newly reachable pages with known sitemap targets. Use `sitemap` to prohibit crawling, or `crawl` to skip sitemap discovery:
+
+```sh
+npm run check -- --production https://docs.example.com \
+  --preview https://preview.example.com --auto-discover --discovery-mode crawl
+```
+
+The Action exposes the same choice:
 
 ```yaml
 - uses: sundaram2021/citation-ci@v1
@@ -19,20 +26,34 @@ The Action accepts the same configuration:
     production: https://docs.example.com
     preview: ${{ env.PREVIEW_URL }}
     auto-discover: 'true'
+    discovery-mode: auto
     mode: enforce
 ```
 
-Automatic discovery reads `robots.txt` sitemap directives, or falls back to `/sitemap.xml` when no directive yields a usable same-origin sitemap URL, including when every declared sitemap is stale, unreachable, or lists no eligible pages. It follows nested sitemap indexes, accepts gzip sitemap bodies, keeps only URLs on the configured production origin, and deduplicates exact normalized URLs. The default `headings` anchor mode adds static IDs on semantic headings and their descendants. `all` adds any non-empty element ID and legacy named anchor. `none` checks only sitemap pages. JavaScript-generated anchors are not discovered.
+The crawler starts at the configured production homepage. It follows only static `a[href]` and `area[href]` navigation links after resolving them against the final document URL and the first valid `<base href>` in the document head. It does not execute JavaScript, inspect forms, scripts, stylesheets, images, or media, and does not crawl cross-origin links. Response content types are checked; non-HTML responses are not added as crawl pages. Fragments are comparison targets, not separate fetches. Query strings are preserved exactly. To prevent query-driven crawl graphs, at most four distinct query strings are crawled per pathname; excess variants produce partial-coverage warnings rather than being rewritten or silently checked at another URL.
 
-Path filters match the URL pathname only. `*` matches any sequence, including `/`; includes are an allowlist when supplied, and excludes take precedence. Queries are preserved and are not matched by these filters. At most 50 include and exclude patterns may be supplied together, and each pattern is limited to 256 characters. Defaults cap discovery at 1,000 pages, 200 anchors per page, 100,000 total anchors, 1,000 sitemap documents, a nesting depth of 10, four concurrent requests, a 10-second request timeout, and a five-minute discovery deadline. `robots.txt` parsing stops after 10,000 lines. Each sitemap response is limited to 8 MiB, with gzip expansion separately limited to 16 MiB; XML nesting is limited to 256 elements, and each document retains at most 10,000 locations. Individual URLs are capped at 8,192 characters and generated anchors at 2,048 characters. The retained page URLs, cached index links, and full generated anchor-target URLs are each limited to 8 MiB. Reaching a discovery limit marks coverage partial. The document cap counts distinct parsed sitemaps: a sitemap reached through a redirect is parsed once, and redirects to an already parsed sitemap are not requested again. Queued sitemap URLs and request attempts, including redirect aliases, are each capped at twice that number, so an alias cannot crowd a distinct sitemap out of discovery. Queued entries are resolved within that request budget before the document cap stops traversal. At most 50 discovery warnings are retained, and each is truncated to 512 characters. Options include `--include-path`, `--exclude-path`, `--max-pages`, `--max-anchors-per-page`, `--max-depth`, `--concurrency` (1–16), `--request-timeout`, and `--discovery-timeout`; repeat the path options to supply several patterns.
+Path filters match pathnames only. `*` matches any characters, including `/`; includes restrict pages eligible for comparison. When includes are set, `/`, ancestor paths, and paths below a wildcard's literal prefix may be traversed to reach matching paths without being added as comparison targets. Excludes take precedence and prevent both comparison and traversal. Without includes, all reachable same-origin paths are in scope except exclusions. At most 50 include/exclude patterns may be supplied together, each no longer than 256 characters. Seeds are the homepage; no extra seed-path configuration is required.
 
-Discovery rejects cross-origin sitemap entries and redirects, and reports partial coverage. In enforce mode, partial discovery fails closed. In report mode, the Action can pass after a completed comparison, but the job summary reports partial coverage and `discovery-complete` remains `false`. If no usable sitemap or eligible page is found, discovery fails rather than reporting a complete scan. This first automatic-discovery implementation does not yet crawl HTML when a site has no usable sitemap. It discovers published production pages and anchors, not external citations; GitHub-wide reference search and persistent JSON inventories are not part of this release.
+Crawler requests use the identifiable `Citation-CI/1.0` user agent and follow robots rules for its product token. Matching specific user-agent groups are combined; the wildcard group applies when there is no matching specific group. `Allow` and `Disallow` use longest-match precedence, with `Allow` winning equal-length conflicts; `*`, terminal `$`, comments, empty directives, and percent-encoding normalization are supported. Rules match the URL path component; query strings remain unchanged in requests but do not alter robots matching. A missing robots file (HTTP 204, 404, or 410) permits crawling. Retrieval failures, oversized rules files, or parser resource-limit exhaustion conservatively disallow crawling; malformed individual rules are ignored and warned. These tested semantics are intentionally described without claiming complete RFC 9309 conformance.
+
+Sitemap inspection and fallback share one deadline, request budget, page/inspection limits, URL inventories, anchor limits, warning budget, and comparison engine. Production HTML fetched for sitemap baselines is reused for crawl links when an incomplete sitemap requires fallback; successfully inspected documents are not fetched again. The existing document inspector still handles redirects, charsets, XHTML, anchor validation, error-page markers, and inconclusive results. Production requests do not receive preview authentication or Vercel bypass headers.
+
+Defaults bound discovery to 1,000 pages/inspections, 1,000 sitemap documents, depth 10, 4 concurrent page requests (maximum 16), a 10-second request timeout, and a five-minute shared deadline. The aggregate request-attempt budget is `max-pages + 2,000`, including sitemap, robots, page requests, and redirect hops. Additional fixed limits include a 10,000-item crawl queue, 100,000 discovered links, four query variants per pathname, 8,192-character URLs, 2 MiB HTML responses, 500 KiB/10,000-line robots files, 200 anchors per page, 100,000 total anchors, 8 MiB retained page/link/anchor-URL inventories, and 50 warnings of at most 512 characters each. Sitemap XML retains its existing 8 MiB response, 16 MiB decoded XML, 256-level nesting, and 10,000-location limits. Reaching a limit marks discovery partial and preserves confirmed regressions; partial coverage fails closed in enforce mode. Report mode can pass after a completed comparison while retaining the warning and `discovery-complete: false`.
+
+The report includes the selected discovery method (`sitemap`, `crawl`, or `combined`), sitemap status, fallback reason, discovered and inspected page counts, anchor count, robots-blocked count, warnings, and coverage. `complete` means the configured discovery scope was exhausted within its limits; it does not mean every published URL was found. A crawler finds reachable pages only, not unlinked/orphan pages, and a sitemap may omit pages. JavaScript-generated content is outside scope.
 
 ### Bounded discovery validation
 
-A local Node 24 fixture used nested sitemap indexes, two heading anchors per page, and identical production and preview pages. With 100 pages, automatic mode compared 300 targets in 458 ms and sampled 118,400 KiB peak RSS; the explicit-inventory run took 445 ms and sampled 119,636 KiB. Automatic mode made 104 production and 100 preview requests, compared with 100 per origin for the explicit inventory. With 1,000 pages, both modes compared 3,000 targets. Automatic mode took 1,495 ms and sampled 207,100 KiB; the explicit inventory took 1,308 ms and sampled 208,044 KiB. Automatic mode made 1,004 production and 1,000 preview requests, compared with 1,000 per origin for the explicit inventory. All fixture comparisons passed. RSS was sampled from the CLI process at 5 ms intervals; these local measurements are not runtime guarantees.
+A deterministic local fixture used connected 100- and 1,000-page graphs, three anchors per page, repeated and cyclic links, 1 ms response delays, and identical production/preview HTML. Each run discovered and inspected every page, compared every page/anchor target, and had complete configured-scope coverage. The observed results were:
 
-A low-rate live sample read the [MDN robots.txt](https://developer.mozilla.org/robots.txt) and [sitemap index](https://developer.mozilla.org/sitemap.xml), then inspected three `/en-US/docs/*` pages. The requests were serial with at least 250 ms between them. The run made six GET requests and found 18 heading anchors; all three sampled pages returned HTTP 200. Coverage was partial by design because the run capped sitemap documents at two and pages at three. This was a discovery smoke test, not a live production-versus-preview regression test.
+| Docs + homepage | Method | Discovered | Anchors | Targets | Production / preview requests | Time | Sampled peak RSS |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 101 | Crawl | 101 | 303 | 404 | 102 / 101 | 387 ms | 122,856 KiB |
+| 101 | Sitemap | 101 | 303 | 404 | 103 / 101 | 372 ms | 113,848 KiB |
+| 1,001 | Crawl | 1,001 | 3,003 | 4,004 | 1,002 / 1,001 | 1,410 ms | 198,708 KiB |
+| 1,001 | Sitemap | 1,001 | 3,003 | 4,004 | 1,003 / 1,001 | 1,439 ms | 198,868 KiB |
+
+Request counts include sitemap/robots requests. Crawl mode made one production request per discovered page plus `robots.txt`; no successfully inspected production page was fetched twice. The single-run measurements used Node v26.13.0 and sampled the CLI process RSS every 10 ms. They are fixture results, not performance guarantees.
 
 ## Run against an existing preview
 
