@@ -343,7 +343,10 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
           sitemapQueue.push({ url, depth: 0 });
           queuedSitemaps.add(url.href);
         }
-        catch (error) { coverage = 'partial'; inventoryComplete = false; warn(error instanceof Error ? error.message : 'invalid sitemap directive'); }
+        catch (error) {
+          coverage = 'partial'; inventoryComplete = false; sitemapFailureOtherThanMissing = true;
+          warn(error instanceof Error ? error.message : 'invalid sitemap directive');
+        }
       }
     } else if ([204, 404, 410].includes(robotsResponse.status)) {
       robots.state = 'missing';

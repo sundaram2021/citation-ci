@@ -6,6 +6,7 @@ import { discover } from './discover.ts';
 import { previewForCommit } from './vercel.ts';
 import { discoverSitemap } from './sitemap.ts';
 import { discoverCrawl } from './crawl.ts';
+import { compilePathMatchers, pathInCrawlScope } from './path-filter.ts';
 import type { SitemapResult } from './sitemap.ts';
 import type { Finding, Source } from './check.ts';
 
@@ -88,6 +89,9 @@ async function main() {
       deadline, requestBudget, includePaths: values['include-path'] ?? [], excludePaths: values['exclude-path'] ?? [],
       anchors: anchors as 'none' | 'headings' | 'all', maxAnchorsPerPage: maxAnchors, errorPageMarker: policy.errorPageMarker
     };
+    const includeMatchers = compilePathMatchers(discoveryOptions.includePaths, 'include');
+    const excludeMatchers = compilePathMatchers(discoveryOptions.excludePaths, 'exclude');
+    const crawlSeedPaths = new Set(['/']);
     const inspectProduction = async (url: URL, anchorSink: Set<string>, signal: AbortSignal, onAnchorLimit: () => void,
       anchorFindings: Map<string, Finding>, onAnchorFailure: () => void, onInvalidAnchor: () => void,
       onLinkLimit: () => void,
@@ -116,7 +120,12 @@ async function main() {
           const target = new URL(link);
           target.hash = '';
           if (!['http:', 'https:'].includes(target.protocol) || target.origin !== production.origin ||
-              target.username || target.password || target.href.length > 8192) return true;
+              target.username || target.password) return true;
+          if (target.href.length > 8192) {
+            if (pathInCrawlScope(target.pathname, discoveryOptions.includePaths, includeMatchers,
+              excludeMatchers, crawlSeedPaths).traversable) onLinkLimit();
+            return true;
+          }
           if (discoveredLinks.has(target.href)) return true;
           if (documentLinkCount >= maxDocumentLinks || documentLinkLength + target.href.length > maxDocumentLinkLength)
             return false;

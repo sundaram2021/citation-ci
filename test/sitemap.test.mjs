@@ -187,6 +187,17 @@ test('falls back when every declared robots sitemap URL is rejected', async () =
   assert.match(found.warnings.join(' '),/cross-origin/);
 });
 
+test('rejected sitemap directives remain incomplete when the fallback sitemap is missing', async () => {
+  const found=await discoverSitemap(origin,{...defaults,allowEmpty:true},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: https://other.example/private.xml');
+    return response('',404);
+  });
+  assert.equal(found.sitemapStatus,'incomplete');
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/cross-origin/);
+});
+
 test('treats robots.txt 204 as empty and checks the fallback sitemap completely', async () => {
   const calls=[];
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{

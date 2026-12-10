@@ -5,11 +5,13 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
-const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false, discoveryFails = false, crawlScenario = false, fragmentStorm = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false, discoveryFails = false, crawlScenario = false, fragmentStorm = false, overlongCrawlLink = false) => {
   const productionBody = topAnchor ? "'<h1 id=\"top\">Top</h1>'" : oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const sitemapPaths = summaryStorm ? "Array.from({length:35},(_,i)=>'/missing-'+i+'.xml?noise='+'w'.repeat(7000))" : JSON.stringify(deadlineScenario ? ['/slow','/docs/guide'] : ['/docs/guide']);
   const crawlHomeBody = fragmentStorm ?
     `'<h1 id="home">Home</h1>'+Array.from({length:25000},(_,i)=>'<a href="/docs/crawled#fragment-'+i+'">fragment</a>').join('')+'<a href="/docs/crawled">final link</a>'` :
+    overlongCrawlLink ?
+    `'<h1 id="home">Home</h1><a href="/docs/crawled?'+ 'x'.repeat(8200) +'">Long link</a>'` :
     `'<h1 id="home">Home</h1><a href="/docs/crawled">Docs</a>'`;
   const slowRoute = deadlineScenario ? `
       if(url.origin===productionOrigin&&url.pathname==='/slow') return new Promise((_resolve,reject)=>{
@@ -123,6 +125,16 @@ test('fragment-only link variants do not consume the bounded crawl-link inventor
   assert.equal(data.discovery.coverage,'complete');
   assert.ok(data.rows.some(row=>row.path==='/docs/crawled'));
   assert.equal(hits.filter(path=>path==='https://docs.test/docs/crawled').length,1);
+});
+
+test('overlong in-scope crawl links make discovery coverage partial',()=>{
+  const result=run(['--auto-discover','--discovery-mode','crawl','--json'],false,false,false,false,false,false,false,
+    undefined,false,undefined,false,false,true,false,true);
+  assert.equal(result.status,2,result.stderr+'\n'+result.stdout);
+  const data=JSON.parse(result.stdout.split('\nHITS:')[0]);
+  assert.equal(data.discovery.coverage,'partial');
+  assert.match(data.discovery.warnings.join(' '),/per-document discovered HTML link inventory limit reached/);
+  assert.ok(!data.rows.some(row=>row.path==='/docs/crawled'));
 });
 
 test('automatic #top anchors require the discovered element to remain in preview',()=>{
