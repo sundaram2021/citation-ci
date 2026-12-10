@@ -28,15 +28,27 @@ jobs:
       # The pinned release above predates the exit-code output. Exercise the
       # triggering revision for the negative check so it can assert the verdict.
       - uses: actions/checkout@v4
-      - name: Compare production with the archived v1.32 site
+      - name: Start deterministic regression fixtures
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/verify-live" "$RUNNER_TEMP/verify-preview"
+          printf '<h1 id="keys">Create an API key</h1>' > "$RUNNER_TEMP/verify-live/auth.html"
+          printf '<h1>Authentication</h1>' > "$RUNNER_TEMP/verify-preview/auth.html"
+          python3 -m http.server 43111 --bind 127.0.0.1 --directory "$RUNNER_TEMP/verify-live" > "$RUNNER_TEMP/verify-live.log" 2>&1 &
+          python3 -m http.server 43112 --bind 127.0.0.1 --directory "$RUNNER_TEMP/verify-preview" > "$RUNNER_TEMP/verify-preview.log" 2>&1 &
+          for port in 43111 43112; do
+            curl --silent --show-error --fail --retry 8 --retry-connrefused "http://127.0.0.1:$port/auth.html" > /dev/null
+          done
+          printf 'http://127.0.0.1:43111/auth.html#keys\n' > "$RUNNER_TEMP/verify-citations.txt"
+      - name: Compare production with the fixture missing the cited anchor
         id: archive
         continue-on-error: true
         uses: ./
         with:
-          production: https://kubernetes.io
-          preview: https://v1-32.docs.kubernetes.io
-          file: ${{ runner.temp }}/citations.txt
-      - name: Assert the archived site fails the check
+          production: http://127.0.0.1:43111
+          preview: http://127.0.0.1:43112
+          file: ${{ runner.temp }}/verify-citations.txt
+      - name: Assert the fixture regression fails the check
         env:
           ARCHIVE_RESULT: ${{ steps.archive.outcome }}
           EXIT_CODE: ${{ steps.archive.outputs.exit-code }}
