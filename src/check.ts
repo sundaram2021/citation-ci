@@ -19,6 +19,17 @@ export function site(value: string): URL {
 
 const localName = (name: string) => name.slice(name.lastIndexOf(':') + 1);
 
+const XML_ENTITIES: Record<string, string> = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'"};
+
+function decodeXmlEntities(value: string) {
+  return value.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (match, ref: string) => {
+    if (ref[0] !== '#') return XML_ENTITIES[ref] ?? match;
+    const code = ref[1] === 'x' || ref[1] === 'X' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+    if (!Number.isFinite(code) || code > 0x10FFFF) return match;
+    return String.fromCodePoint(code);
+  });
+}
+
 const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr']);
 
@@ -40,10 +51,10 @@ function xmlAnchorIds(html: string, mode: 'headings' | 'all') {
     const local = localName(tag.name);
     const heading = /^h[1-6]$/.test(local);
     const id = tag.attrs.get('id');
-    if (id && (mode === 'all' || heading || headingDepth > 0)) ids.add(id);
+    if (id && (mode === 'all' || heading || headingDepth > 0)) ids.add(decodeXmlEntities(id));
     if (mode === 'all' && local === 'a') {
       const name = tag.attrs.get('name');
-      if (name) ids.add(name);
+      if (name) ids.add(decodeXmlEntities(name));
     }
     if (!tag.selfClosing && !VOID_ELEMENTS.has(local)) {
       open.push(local);
@@ -103,25 +114,27 @@ function detectCharset(bytes: Buffer) {
   if (bytes[0] === 0xFF && bytes[1] === 0xFE) return 'utf-16le';
   if (bytes[0] === 0xFE && bytes[1] === 0xFF) return 'utf-16be';
   const head = bytes.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?-->/g, '');
-  const label = metaCharset(head);
-  if (!label) return 'utf-8';
-  let encoding: string;
-  try { encoding = new TextDecoder(label).encoding; } catch { return 'utf-8'; }
-  // Browsers treat a meta-declared UTF-16 document as UTF-8; BOM and HTTP labels still decide.
-  return encoding === 'utf-16le' || encoding === 'utf-16be' ? 'utf-8' : encoding;
+  for (const label of metaCharsets(head)) {
+    let encoding: string;
+    try { encoding = new TextDecoder(label).encoding; } catch { continue; }
+    // Browsers treat a meta-declared UTF-16 document as UTF-8; BOM and HTTP labels still decide.
+    return encoding === 'utf-16le' || encoding === 'utf-16be' ? 'utf-8' : encoding;
+  }
+  return 'utf-8';
 }
 
-function metaCharset(head: string) {
+function metaCharsets(head: string) {
+  const labels: string[] = [];
   for (const { name, attrs } of htmlTags(head)) {
     if (name !== 'meta') continue;
     const declared = attrs.get('charset')?.trim();
-    if (declared) return declared;
+    if (declared) { labels.push(declared); continue; }
     if (attrs.get('http-equiv')?.trim().toLowerCase() === 'content-type') {
       const label = /charset\s*=\s*["']?\s*([^"'\s;]+)/i.exec(attrs.get('content') ?? '')?.[1];
-      if (label) return label;
+      if (label) labels.push(label);
     }
   }
-  return undefined;
+  return labels;
 }
 
 // Scans real start tags only: quoted attribute values and raw-text elements cannot yield meta declarations.
@@ -313,7 +326,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
             const target = new URL(source);
             target.hash = encodeURIComponent(id);
             const knownAnchor = overrideHash === undefined || explicitLandingAnchor === id;
-            policy.anchorFindingSink.set(target.href, evaluate(target, overrideHash ?? target.hash, knownAnchor));
+            policy.anchorFindingSink.set(id, evaluate(target, overrideHash ?? target.hash, knownAnchor));
           }
         }
         return findings;

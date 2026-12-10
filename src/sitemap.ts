@@ -568,7 +568,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         selected.add(id);
         remainingAnchors--;
         totalAnchorUrlLength += targetUrlLength;
-        baseline.set(target.href, anchorFindings.get(target.href) ?? result);
+        baseline.set(target.href, anchorFindings.get(id) ?? result);
       }
       pageAnchors.set(url.href, selected);
     }

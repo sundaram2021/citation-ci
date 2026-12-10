@@ -163,6 +163,26 @@ test('self-closing scripts and namespaced headings keep XHTML anchors', async t 
   assert.deepEqual([...sink], ['ns', 'after']);
 });
 
+test('XHTML character references decode to anchor IDs', async t => {
+  const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="caf&#233;">Café</h2>' +
+    '<h3 id="a&amp;b">A</h3></body></html>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body,
+    {headers: {'content-type': 'application/xhtml+xml'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café', 'a&b']);
+  assert.equal((await inspect(new URL('/guide#caf%C3%A9', origin), origin)).state, 'ok');
+});
+
+test('an unsupported charset declaration does not hide a later valid one', async t => {
+  const body = '<meta charset="not-a-charset"><meta charset="windows-1252"><h2 id="café">Guide</h2>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+    {headers: {'content-type': 'text/html'}}));
+  const sink = new Set();
+  await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+  assert.deepEqual([...sink], ['café']);
+});
+
 test('self-closing XHTML headings do not absorb sibling IDs', async t => {
   const body = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="title"/><p id="body">Text</p></body></html>';
   t.mock.method(globalThis, 'fetch', async () => new Response(body,
