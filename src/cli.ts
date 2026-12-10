@@ -409,8 +409,13 @@ async function main() {
   const regressions = rows.filter(row => row.verdict === 'regression').length;
   const unknown = rows.filter(row => row.verdict === 'inconclusive').length;
   const externalSummary = externalDiscovery ? `; external github: ${externalDiscovery.stats.references} verified references in ${externalDiscovery.stats.files} files across ${externalDiscovery.stats.repositories} repositories (${externalDiscovery.coverage} coverage)` : '';
+  // Coverage from the input file or the retained output inventory stays relevant unless fresh discovery supersedes it.
+  const savedComplete = (autoDiscovery || !existingInventory?.discovery.production ||
+      existingInventory.discovery.production.coverage === 'complete') &&
+    (externalDiscovery || !existingInventory?.discovery.github ||
+      existingInventory.discovery.github.coverage === 'complete');
   const loadedComplete = (!loadedDiscovery?.production || loadedDiscovery.production.coverage === 'complete') &&
-    (!loadedDiscovery?.github || loadedDiscovery.github.coverage === 'complete');
+    (!loadedDiscovery?.github || loadedDiscovery.github.coverage === 'complete') && savedComplete;
   const summary = (preview ? rows.length + ' checked, ' + regressions + ' new regression' + (regressions === 1 ? '' : 's') + ', ' + unknown + ' inconclusive' +
     (autoDiscovery ? `; ${autoDiscovery.method} discovery: ${autoDiscovery.pages} pages, ${autoDiscovery.anchors} anchors (${autoDiscovery.coverage})` : '') :
     citations.filter(citation => !isSensitiveTarget(citation.url)).length + ' targets inventoried' +

@@ -425,14 +425,18 @@ test('merging a text inventory preserves the existing discovery metadata', async
   const output = join(dir, 'existing.json');
   await writeFile(output, JSON.stringify({
     schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: '2026-12-10T00:00:00.000Z',
-    discovery: {production: {method: 'sitemap', coverage: 'partial'}},
+    discovery: {production: {method: 'sitemap', coverage: 'partial'},
+      github: {coverage: 'partial', verifiedAt: '2026-12-10T00:00:00.000Z', scopes: ['org:acme']}},
     targets: [{url: '/legacy', discoverySources: ['sitemap'], references: []}]
   }));
   const result = await spawnCli(['src/cli.ts', '--production', 'https://docs.test', '--file', citations,
-    '--output', output, '--json'], {...process.env});
+    '--output', output, '--json'], {...process.env, GITHUB_OUTPUT: join(dir, 'output')});
   assert.equal(result.status, 0, result.stderr);
   const inventory = parseInventoryJson(await readFile(output, 'utf8'), new URL('https://docs.test'));
   assert.deepEqual(inventory.discovery.production, {method: 'sitemap', coverage: 'partial'});
+  assert.deepEqual(inventory.discovery.github, {coverage: 'partial', verifiedAt: '2026-12-10T00:00:00.000Z',
+    scopes: ['org:acme']});
+  assert.match(await readFile(join(dir, 'output'), 'utf8'), /discovery-complete=false/);
 });
 
 test('re-exporting a JSON inventory keeps per-target discovery sources', async t => {
