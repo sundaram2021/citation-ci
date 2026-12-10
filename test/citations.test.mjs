@@ -260,6 +260,17 @@ test('deeply nested XHTML namespace declarations stay within a linear scan', asy
   assert.ok(performance.now()-started<10000,`took ${performance.now()-started}ms`);
 });
 
+test('XHTML script CDATA sections cannot end raw-text scanning early', async t => {
+  const body='<html xmlns="http://www.w3.org/1999/xhtml"><body><script><![CDATA[ var s = "</script><a href=\'/fake\'>"; ]]></script>'+
+    '<a href="/docs/real">Real</a></body></html>';
+  t.mock.method(globalThis,'fetch',async()=>new Response(body,{headers:{'content-type':'application/xhtml+xml'}}));
+  const links=[];
+  await inspectDocument([new URL('/docs/page',origin)],origin,{
+    onDocumentLinks:(_documentUrl,link)=>{links.push(link.href);return true;}
+  });
+  assert.deepEqual(links,[new URL('/docs/real',origin).href]);
+});
+
 test('prefixed XHTML scripts and script strings keep later headings', async t => {
   const bodies = [
     '<html xmlns="http://www.w3.org/1999/xhtml"><body><xhtml:script>var x = 1;</xhtml:script><h2 id="after">A</h2></body></html>',

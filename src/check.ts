@@ -264,9 +264,17 @@ function* htmlTags(html: string, deadline?: number): Generator<HtmlTag> {
     const selfClosing = /\/\s*>$/.test(html.slice(i, j));
     if (!selfClosing && ['script', 'style', 'template', 'textarea', 'title'].includes(localName(name))) {
       // Only a real end tag (followed by whitespace, '/', or '>') ends raw text; lookahead avoids
-      // resuming inside script strings, and the full name keeps prefixed elements closed.
-      const end = new RegExp('</' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?=[\\s/>])', 'i').exec(html.slice(j));
-      j = end ? j + end.index : html.length;
+      // resuming inside script strings, and the full name keeps prefixed elements closed. CDATA
+      // sections are opaque, so a literal end tag inside them cannot end the raw text early.
+      const end = new RegExp('</' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?=[\\s/>])', 'i');
+      for (;;) {
+        const close = end.exec(html.slice(j));
+        const cdata = html.indexOf('<![CDATA[', j);
+        if (cdata < 0 || (close && close.index < cdata - j)) { j = close ? j + close.index : html.length; break; }
+        const cdataEnd = html.indexOf(']]>', cdata + 9);
+        if (cdataEnd < 0) { j = html.length; break; }
+        j = cdataEnd + 3;
+      }
     }
     yield { name, attrs, closing: false, selfClosing };
     i = html.indexOf('<', j);

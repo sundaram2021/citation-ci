@@ -150,8 +150,45 @@ test('does not fetch a redirect destination again when it links back to itself',
   const result=await discoverCrawl(origin,options(origin),inspector(origin));
   assert.equal(requests.filter(path=>path==='/docs/').length,1,JSON.stringify(requests));
   assert.equal(requests.filter(path=>path==='/docs/next').length,1);
+  // The linked redirect destination is a comparison target, backed by the cached inspection.
+  assert.ok(result.citations.some(citation=>citation.url.pathname==='/docs/'));
+  assert.equal(result.baseline.get(new URL('/docs/',origin).href).state,'ok');
   assert.ok(result.citations.some(citation=>citation.url.pathname==='/docs/next'));
   assert.equal(result.coverage,'complete',JSON.stringify(result.warnings));
+});
+
+test('sitemap redirect hops may traverse allowed ancestor corridor paths',async t=>{
+  const {origin,requests}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {contentType:'text/plain',body:'Sitemap: /sitemap.xml'};
+    if(url==='/sitemap.xml') return {contentType:'application/xml',body:
+      `<urlset><url><loc>${origin.href}docs/guide</loc></url></urlset>`};
+    if(url==='/docs/guide') return {redirect:'/docs'};
+    if(url==='/docs') return {body:'<h1 id="docs">Docs</h1><a href="/docs/next">next</a>'};
+    if(url==='/docs/next') return {body:'<h1 id="next">Next</h1>'};
+    return undefined;
+  });
+  const result=await discoverSitemap(origin,{maxPages:100,maxDocuments:10,maxTotalAnchors:1000,maxDepth:10,concurrency:1,
+    requestTimeout:1000,discoveryTimeout:5000,deadline:Date.now()+5000,requestBudget:{remaining:100},
+    includePaths:['/docs/*'],excludePaths:[]},inspector(origin));
+  assert.ok(requests.includes('/docs'),JSON.stringify(requests));
+  // The ancestor hop is traversed (the parent-redirect verdict is separate); it must not be policy-blocked.
+  assert.notEqual(result.baseline.get(new URL('/docs/guide',origin).href).detail,'request blocked by crawl policy');
+});
+
+test('sitemap discovery rejects invalid UTF-8 robots.txt policies',async t=>{
+  const {origin,requests}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {contentType:'text/plain',body:Buffer.from([0xff,0xfe,0x2f])};
+    if(url==='/sitemap.xml') return {contentType:'application/xml',body:
+      `<urlset><url><loc>${origin.href}docs/page</loc></url></urlset>`};
+    if(url==='/docs/page') return {body:'<h1 id="page">Page</h1>'};
+    return undefined;
+  });
+  const result=await discoverSitemap(origin,{maxPages:100,maxDocuments:10,maxTotalAnchors:1000,maxDepth:10,concurrency:1,
+    requestTimeout:1000,discoveryTimeout:5000,deadline:Date.now()+5000,requestBudget:{remaining:100},
+    includePaths:[],excludePaths:[]},inspector(origin));
+  assert.equal(result.robots.state,'inaccessible');
+  assert.ok(!requests.includes('/docs/page'),JSON.stringify(requests));
+  assert.ok(result.warnings.some(warning=>/robots\.txt could not be read/.test(warning)));
 });
 
 test('sitemap pages redirected into excluded paths do not seed the fallback crawl',async t=>{

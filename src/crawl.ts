@@ -319,6 +319,12 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
         if (!linkLimitReported) { warnings.warn('per-document discovered HTML link inventory limit reached'); linkLimitReported = true; }
       }
       let traversalLinks = item.outlinks;
+      if (item.known && item.result && item.scope.eligible && !citations.has(item.url.href)) {
+        // A page reached only through a redirect is still a comparison target once it is linked.
+        if (!pages.has(item.url.href)) pages.set(item.url.href, item.url);
+        baseline.set(item.url.href, item.result);
+        citations.set(item.url.href, { url: item.url, count: 1, engines: new Set() });
+      }
       if (!item.known) {
         if (!item.result) {
           coverage = 'partial';
@@ -356,16 +362,15 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
         }
         links.set(item.url.href, retained);
         traversalLinks = retained;
-        // Links to the final redirect destination are not fetched again: cache the inspected
-        // document under that URL and schedule it so it is not enqueued a second time.
-        if (item.documentUrl && item.documentUrl !== item.url.href) {
+        // Cache the inspected document under its final redirect URL so a later link to it becomes
+        // a comparison target without being fetched again (it stays enqueueable as a known page).
+        if (item.documentUrl && item.documentUrl !== item.url.href && comparisonDocument) {
           let finalUrl: URL | undefined;
           try { finalUrl = new URL(item.documentUrl); } catch { /* Invalid final URLs cannot be scheduled. */ }
           if (finalUrl && sameOriginUrl(finalUrl, origin) &&
-              pathInCrawlScope(finalUrl.pathname, options.includePaths, includeMatchers, excludeMatchers, seedPaths).traversable &&
-              !scheduled.has(finalUrl.href)) {
-            scheduled.add(finalUrl.href);
+              pathInCrawlScope(finalUrl.pathname, options.includePaths, includeMatchers, excludeMatchers, seedPaths).traversable) {
             if (!links.has(finalUrl.href)) links.set(finalUrl.href, retained);
+            if (!baseline.has(finalUrl.href)) baseline.set(finalUrl.href, item.result);
           }
         }
         if (item.anchorFailure) {

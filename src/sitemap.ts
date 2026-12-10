@@ -4,7 +4,7 @@ import { Readable } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { SaxesParser } from 'saxes';
 import type { Citation, Finding } from './check.ts';
-import { compilePathMatchers, matches, validatePathFilterCount } from './path-filter.ts';
+import { compilePathMatchers, matches, pathInCrawlScope, validatePathFilterCount } from './path-filter.ts';
 import { parseRobots, robotsAllows, type RobotsPolicy } from './robots.ts';
 
 export type SitemapOptions = {
@@ -310,7 +310,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     const { response: robotsResponse, url: finalRobotsUrl } = await getSameOrigin(robotsUrl, origin, deadline, options.requestTimeout, get, undefined, budget);
     if (robotsResponse.status === 200) {
       const bytes = await bodyBytes(robotsResponse, deadline);
-      const text = new TextDecoder().decode(bytes);
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       const robotsBytes = Buffer.byteLength(text);
       if (robotsBytes <= 500 * 1024) {
         robots.state = 'available';
@@ -365,13 +365,15 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
     warn('robots.txt could not be read: ' + (error instanceof Error ? error.message : 'request failed'));
   }
   const robotsDecisions = new Map<string, boolean>();
+  const crawlSeedPaths = new Set(['/']);
   const robotsGate = async (url: URL) => {
     if (Date.now() >= deadline) return false;
     if (url.origin !== origin.origin || url.username || url.password || url.href.length > MAX_LOCATION_LENGTH) return false;
-    // Sitemap pages are already filtered by path, but redirect hops must not leave that scope
-    // (their links would otherwise seed the fallback crawl from an excluded path).
-    if (matches(url.pathname, excludeMatchers) ||
-        (includeMatchers.length && !matches(url.pathname, includeMatchers))) return false;
+    // Sitemap pages are already filtered by path, but redirect hops must not leave the crawl scope
+    // (their links would otherwise seed the fallback crawl from an excluded path). Ancestor
+    // corridor paths stay traversable, exactly as they do for the HTML crawler.
+    if (!pathInCrawlScope(url.pathname, options.includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).traversable)
+      return false;
     if (!robotsPolicy) { coverage = 'partial'; return false; }
     const cached = robotsDecisions.get(url.pathname);
     const allowed = cached ?? robotsAllows(url, robotsPolicy, deadline);
