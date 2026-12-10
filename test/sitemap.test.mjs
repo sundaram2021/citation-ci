@@ -852,6 +852,21 @@ test('a redirected fallback sitemap still retries its depth-skipped children', a
   assert.match(found.warnings.join(' '),/nesting depth limit/);
 });
 
+test('retries skipped descendants when the fallback redirects to a parsed index', async () => {
+  const found=await discoverSitemap(origin,{...defaults,maxDepth:1},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input);
+    if(url.pathname==='/robots.txt') return response('Sitemap: /a.xml\n');
+    if(url.pathname==='/a.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/index.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/index.xml') return response('<sitemapindex><sitemap><loc>https://docs.example/child.xml</loc></sitemap></sitemapindex>');
+    if(url.pathname==='/sitemap.xml') return response('',301,{location:'/index.xml'});
+    if(url.pathname==='/child.xml') return response('<urlset><url><loc>https://docs.example/deep</loc></url></urlset>');
+    throw new Error('unexpected request '+url.href);
+  });
+  assert.deepEqual(found.citations.map(c=>c.url.pathname),['/deep']);
+  assert.equal(found.coverage,'partial');
+  assert.match(found.warnings.join(' '),/nesting depth limit/);
+});
+
 test('a trailing redirect alias does not make complete coverage partial', async () => {
   const found=await discoverSitemap(origin,{...defaults,maxDocuments:2},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input);

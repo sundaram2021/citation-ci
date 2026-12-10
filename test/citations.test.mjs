@@ -144,6 +144,22 @@ test('meta charset prescan ignores lookalike attributes and honors http-equiv', 
   }
 });
 
+test('commented-out labels are ignored before a real declaration', async t => {
+  const heads = [
+    '<!-- <meta charset="not-a-charset"> --><meta charset="windows-1252">',
+    '<!-- <meta charset="utf-8"> --><meta http-equiv="Content-Type" content="text/html; charset=windows-1252">',
+  ];
+  for (const head of heads) {
+    const body = head + '<h2 id="café">Guide</h2>';
+    t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'latin1'),
+      {headers: {'content-type': 'text/html'}}));
+    const sink = new Set();
+    await inspectDocument([new URL('/guide', origin)], origin, {anchorSink: sink, anchorMode: 'headings'});
+    assert.deepEqual([...sink], ['café'], head);
+    t.mock.restoreAll();
+  }
+});
+
 test('meta examples inside quoted attribute values do not set the encoding', async t => {
   const body = `<div title='<meta charset="windows-1252">'></div><h2 id="café">Guide</h2>`;
   t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from(body, 'utf8'),

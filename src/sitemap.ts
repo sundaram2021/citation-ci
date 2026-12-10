@@ -245,7 +245,10 @@ function rawGet(input: RequestInfo | URL, init?: RequestInit): Promise<Response>
   });
 }
 
-const ALREADY_PARSED = Symbol('already-parsed-sitemap');
+class AlreadyParsed extends Error {
+  readonly url: string;
+  constructor(url: string) { super('sitemap already parsed'); this.url = url; }
+}
 
 type RequestBudget = { remaining: number };
 
@@ -253,7 +256,7 @@ async function getSameOrigin(url: URL, origin: URL, deadline: number, timeout: n
   isParsed?: (url: URL) => boolean, budget?: RequestBudget) {
   let current = new URL(url);
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-    if (isParsed?.(current)) throw ALREADY_PARSED;
+    if (isParsed?.(current)) throw new AlreadyParsed(current.href);
     if (!eligible(current, origin)) throw new Error('cross-origin sitemap URL or redirect rejected: ' + current.origin);
     if (current.href.length > MAX_LOCATION_LENGTH) throw new Error(`sitemap URL exceeds ${MAX_LOCATION_LENGTH} characters`);
     if (budget && budget.remaining-- <= 0) throw new Error('sitemap request limit reached');
@@ -390,7 +393,11 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
         doc = parseXml(new TextDecoder('utf-8', { fatal: true }).decode(await bodyBytes(response, deadline)), deadline);
       } catch (error) {
-        if (error === ALREADY_PARSED) continue;
+        if (error instanceof AlreadyParsed) {
+          // A redirect to a parsed index still identifies the fallback root for the depth retry.
+          if (item.url.href === fallbackUrl.href) fallbackFinalUrl = error.url;
+          continue;
+        }
         coverage = 'partial';
         warn(`sitemap ${item.url.pathname} could not be read: ${error instanceof Error ? error.message : 'request failed'}`);
         await response?.body?.cancel().catch(() => {});
