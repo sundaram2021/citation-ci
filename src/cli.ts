@@ -113,14 +113,16 @@ async function main() {
         onDocumentLinkLimit: onLinkLimit,
         deadline,
         ...(discoveredLinks ? { onDocumentLinks: (_documentUrl, link) => {
-          if (!['http:', 'https:'].includes(link.protocol) || link.origin !== production.origin ||
-              link.username || link.password || link.href.length > 8192) return true;
-          if (discoveredLinks.has(link.href)) return true;
-          if (documentLinkCount >= maxDocumentLinks || documentLinkLength + link.href.length > maxDocumentLinkLength)
+          const target = new URL(link);
+          target.hash = '';
+          if (!['http:', 'https:'].includes(target.protocol) || target.origin !== production.origin ||
+              target.username || target.password || target.href.length > 8192) return true;
+          if (discoveredLinks.has(target.href)) return true;
+          if (documentLinkCount >= maxDocumentLinks || documentLinkLength + target.href.length > maxDocumentLinkLength)
             return false;
-          discoveredLinks.add(link.href);
+          discoveredLinks.add(target.href);
           documentLinkCount++;
-          documentLinkLength += link.href.length;
+          documentLinkLength += target.href.length;
           return true;
         } } : {})
       });

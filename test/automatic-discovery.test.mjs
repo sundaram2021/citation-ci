@@ -5,9 +5,12 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
-const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false, discoveryFails = false, crawlScenario = false) => {
+const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenario = false, fragmentRedirect = false, previewMissing = false, topAnchor = false, topRedirect = false, outputFile, deadlineBeforeFirstPage = false, summaryFile, summaryStorm = false, discoveryFails = false, crawlScenario = false, fragmentStorm = false) => {
   const productionBody = topAnchor ? "'<h1 id=\"top\">Top</h1>'" : oversizedHtml ? "'<h2 id=\"api-keys\">'+'x'.repeat(2*1024*1024)" : "'<h2 id=\"api-keys\">API</h2><div id=\"generated-widget\"></div>'";
   const sitemapPaths = summaryStorm ? "Array.from({length:35},(_,i)=>'/missing-'+i+'.xml?noise='+'w'.repeat(7000))" : JSON.stringify(deadlineScenario ? ['/slow','/docs/guide'] : ['/docs/guide']);
+  const crawlHomeBody = fragmentStorm ?
+    `'<h1 id="home">Home</h1>'+Array.from({length:25000},(_,i)=>'<a href="/docs/crawled#fragment-'+i+'">fragment</a>').join('')+'<a href="/docs/crawled">final link</a>'` :
+    `'<h1 id="home">Home</h1><a href="/docs/crawled">Docs</a>'`;
   const slowRoute = deadlineScenario ? `
       if(url.origin===productionOrigin&&url.pathname==='/slow') return new Promise((_resolve,reject)=>{
         const timer=setTimeout(()=>reject(new Error('slow fixture did not time out')),2000);
@@ -32,6 +35,7 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
     const productionOrigin='http://127.0.0.1:'+productionServer.address().port;
     const previewOrigin='https://preview.test';
     const sitemapPaths=${sitemapPaths};
+    const crawlHomeBody=${crawlHomeBody};
     const realSitemapBody='<urlset><url><loc>'+productionOrigin+'/docs/guide</loc></url></urlset>';
     const sitemapBody=${summaryStorm ? "'<sitemapindex><sitemap><loc>'+productionOrigin+'/real-sitemap.xml</loc></sitemap>'+sitemapPaths.map(path=>'<sitemap><loc>'+productionOrigin+path+'</loc></sitemap>').join('')+'</sitemapindex>'" : "'<urlset>'+sitemapPaths.map(path=>'<url><loc>'+productionOrigin+path+'</loc></url>').join('')+'</urlset>'"};
     process.argv[process.argv.indexOf('--production')+1]=productionOrigin;
@@ -41,7 +45,7 @@ const run = (args, oversizedHtml = false, parentRedirect = false, deadlineScenar
       hits.push((url.origin===productionOrigin?'https://docs.test':url.origin===previewOrigin?'https://preview.test':url.origin)+url.pathname);
       ${slowRoute}
       if(${crawlScenario}&&url.origin===productionOrigin&&url.pathname==='/robots.txt') return new Response('',{status:404});
-      if(${crawlScenario}&&url.origin===productionOrigin&&url.pathname==='/') return new Response('<h1 id="home">Home</h1><a href="/docs/crawled">Docs</a>',{headers:{'content-type':'text/html'}});
+      if(${crawlScenario}&&url.origin===productionOrigin&&url.pathname==='/') return new Response(${crawlHomeBody},{headers:{'content-type':'text/html'}});
       if(${crawlScenario}&&url.origin===productionOrigin&&url.pathname==='/docs/crawled') return new Response('<h1 id="guide">Guide</h1>',{headers:{'content-type':'text/html'}});
       if(${crawlScenario}&&url.origin===previewOrigin&&url.pathname==='/') return new Response('<h1 id="home">Home</h1>',{headers:{'content-type':'text/html'}});
       if(${crawlScenario}&&url.origin===previewOrigin&&url.pathname==='/docs/crawled') return new Response('',{status:404});
@@ -106,6 +110,18 @@ test('crawl mode skips sitemap discovery and finds pages with no sitemap',()=>{
   assert.equal(data.discovery.method,'crawl');
   assert.equal(data.discovery.sitemapDocuments,0);
   assert.ok(!hits.includes('sitemap /sitemap.xml'));
+  assert.equal(hits.filter(path=>path==='https://docs.test/docs/crawled').length,1);
+});
+
+test('fragment-only link variants do not consume the bounded crawl-link inventory',()=>{
+  const result=run(['--auto-discover','--discovery-mode','crawl','--json'],false,false,false,false,false,false,false,
+    undefined,false,undefined,false,false,true,true);
+  assert.equal(result.status,1,result.stderr+'\n'+result.stdout.slice(0,1000));
+  const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+  const data=JSON.parse(jsonText);
+  const hits=JSON.parse(hitsLine.trim());
+  assert.equal(data.discovery.coverage,'complete');
+  assert.ok(data.rows.some(row=>row.path==='/docs/crawled'));
   assert.equal(hits.filter(path=>path==='https://docs.test/docs/crawled').length,1);
 });
 

@@ -337,7 +337,8 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
           const url = sitemapUrl(directive, finalRobotsUrl, origin);
           if (seenSitemaps.has(url.href) || queuedSitemaps.has(url.href) || parsedSitemaps.has(url.href)) continue;
           if (queuedSitemaps.size >= queueCapacity) {
-            coverage = 'partial'; inventoryComplete = false; warn('sitemap queue limit reached'); break;
+            coverage = 'partial'; inventoryComplete = false; sitemapFailureOtherThanMissing = true;
+            warn('sitemap queue limit reached'); break;
           }
           sitemapQueue.push({ url, depth: 0 });
           queuedSitemaps.add(url.href);
@@ -574,7 +575,7 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         coverage = 'partial'; inventoryComplete = false;
         warn('per-document discovered HTML link inventory limit reached');
       }
-      if (pageLinks) {
+      if (pageLinks && result?.state !== 'unknown') {
         const retained: string[] = [];
         for (const link of pageLinks) {
           if (discoveredLinkCount >= 100000 || totalDiscoveredLinkLength + link.length > 8 * 1024 * 1024) {
@@ -595,10 +596,9 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
         coverage = 'partial';
         if (!deadlineWarningReported) warn('discovery deadline reached while inspecting production pages');
         deadlineWarningReported = true;
-        if (collectLinks) links.set(url.href, []);
         continue;
       }
-      if (collectLinks && !links.has(url.href)) links.set(url.href, []);
+      if (collectLinks && result.state !== 'unknown' && !links.has(url.href)) links.set(url.href, []);
       baseline.set(url.href, result);
       if (result.state === 'unknown') {
         coverage = 'partial';

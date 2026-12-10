@@ -9,7 +9,7 @@ const MAX_URL_LENGTH = 8192;
 const PRODUCT_TOKEN = 'citation-ci';
 
 function normalizePercentEncoding(value: string) {
-  const encoded = value.replace(/[^\x00-\x7f]/g, character =>
+  const encoded = value.replace(/[^\x00-\x7f]/gu, character =>
     [...Buffer.from(character)].map(byte => '%' + byte.toString(16).toUpperCase().padStart(2, '0')).join(''));
   return encoded.replace(/%([0-9a-f]{2})/gi, (whole, digits: string) => {
     const code = Number.parseInt(digits, 16);

@@ -193,11 +193,8 @@ test('fails closed when robots.txt cannot be retrieved and allows missing robots
     if(url==='/') return {body:'<h1 id="home">Home</h1>'};
     return undefined;
   });
-  const denied=await discoverCrawl(unavailable.origin,options(unavailable.origin),inspector(unavailable.origin));
-  assert.equal(denied.pages,0);
-  assert.equal(denied.coverage,'partial');
-  assert.equal(denied.robotsBlocked,0);
-  assert.ok(denied.warnings.some(warning=>/robots\.txt could not be read/.test(warning)));
+  await assert.rejects(discoverCrawl(unavailable.origin,options(unavailable.origin),inspector(unavailable.origin)),
+    /could not be read; crawling is disallowed/);
   assert.ok(!unavailable.requests.includes('/'));
 
   const missing=await fixture(t,url=>{
@@ -209,6 +206,16 @@ test('fails closed when robots.txt cannot be retrieved and allows missing robots
   assert.equal(allowed.pages,1);
   assert.equal(allowed.coverage,'complete');
   assert.ok(missing.requests.includes('/'));
+});
+
+test('fails discovery when no eligible page is reachable',async t=>{
+  const {origin}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {status:404,contentType:'text/plain'};
+    if(url==='/') return {body:'<h1 id="home">Home</h1>'};
+    return undefined;
+  });
+  await assert.rejects(discoverCrawl(origin,options(origin,{includePaths:['/unreachable/*']}),inspector(origin)),
+    /found no eligible pages within the configured scope/);
 });
 
 test('reuses sitemap inspection links and baselines without fetching production HTML again',async t=>{
@@ -267,6 +274,36 @@ test('auto fallback reuses the sitemap-fetched production page and retains sitem
   assert.equal(requests.filter(path=>path==='/docs/next').length,1);
   assert.ok(result.warnings.some(warning=>/broken\.xml could not be read: HTTP 503/.test(warning)));
   assert.equal(result.coverage,'partial');
+});
+
+test('retries sitemap pages whose production inspection failed before caching links',async t=>{
+  const {origin,requests}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {contentType:'text/plain',body:'Sitemap: /broken.xml'};
+    if(url==='/broken.xml') return {status:503,contentType:'application/xml'};
+    if(url==='/sitemap.xml') return {contentType:'application/xml',body:
+      `<urlset><url><loc>${origin.href}</loc></url></urlset>`};
+    if(url==='/') return {body:'<a href="/docs/reachable">reachable</a>'};
+    if(url==='/docs/reachable') return {body:'<h1 id="page">Page</h1>'};
+    return undefined;
+  });
+  let pageInspectionCalls=0;
+  const inspectWithTransientFailure=async(...args)=>{
+    pageInspectionCalls++;
+    if(pageInspectionCalls===1) return {state:'unknown',detail:'temporary fixture failure'};
+    return inspector(origin)(...args);
+  };
+  const deadline=Date.now()+5000;
+  const requestBudget={remaining:100};
+  const sitemap=await discoverSitemap(origin,{maxPages:100,maxDocuments:10,maxTotalAnchors:1000,maxDepth:10,concurrency:1,
+    requestTimeout:1000,discoveryTimeout:5000,deadline,requestBudget,includePaths:[],excludePaths:[],allowEmpty:true,collectLinks:true},
+    inspectWithTransientFailure);
+  assert.equal(sitemap.sitemapStatus,'incomplete');
+  assert.ok(!sitemap.links.has(origin.href));
+  const result=await discoverCrawl(origin,options(origin,{deadline,requestBudget}),inspectWithTransientFailure,sitemap);
+  assert.equal(result.pages,2,JSON.stringify({result,requests,pageInspectionCalls,sitemap}));
+  assert.equal(pageInspectionCalls,3);
+  assert.equal(requests.filter(path=>path==='/').length,1);
+  assert.ok(requests.includes('/docs/reachable'));
 });
 
 test('robots rules block sitemap-discovered HTML before inspection and are reported inconclusively',async t=>{

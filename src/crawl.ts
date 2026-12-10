@@ -417,6 +417,8 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
   }
   if (robotsBlocked) warnings.warn(`${robotsBlocked} crawl destination(s) were disallowed by robots.txt`);
   const finalCitations = [...citations.values()].sort((a, b) => a.url.href.localeCompare(b.url.href));
+  if (!finalCitations.length) throw new Error('HTML crawling found no eligible pages within the configured scope' +
+    (warnings.get().length ? ': ' + warnings.get().join('; ') : ''));
   const pageCount = finalCitations.filter(citation => !citation.url.hash).length;
   const method = prior && prior.pages > 0 ? 'combined' : 'crawl';
   return {

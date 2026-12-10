@@ -267,23 +267,39 @@ function* htmlTags(html: string, deadline?: number): Generator<HtmlTag> {
 
 function xmlNavigationLinks(html: string, documentUrl: URL, deadline: number | undefined,
   onLink: (url: URL) => boolean) {
+  const xhtmlNamespace = 'http://www.w3.org/1999/xhtml';
   let base = new URL(documentUrl);
   let baseSelected = false;
-  const open: string[] = [];
-  for (const tag of htmlTags(html, deadline)) {
-    if (tag.closing) {
-      const index = open.lastIndexOf(localName(tag.name));
-      if (index >= 0) open.length = index;
-      continue;
+  const navigationTags = function* () {
+    const stack: { name: string; bindings: Map<string, string> }[] = [];
+    for (const tag of htmlTags(html, deadline)) {
+      if (tag.closing) {
+        const index = stack.findLastIndex(entry => entry.name === tag.name);
+        if (index >= 0) stack.length = index;
+        continue;
+      }
+      const bindings = new Map(stack.at(-1)?.bindings);
+      for (const [name, value] of tag.attrs) {
+        if (name === 'xmlns') bindings.set('', value);
+        else if (name.startsWith('xmlns:')) bindings.set(name.slice(6), value);
+      }
+      const prefix = tag.name.includes(':') ? tag.name.slice(0, tag.name.indexOf(':')) : '';
+      yield { tag, namespace: bindings.get(prefix) ?? '', inHead: stack.some(entry =>
+        localName(entry.name) === 'head' && entry.bindings.get(entry.name.includes(':') ? entry.name.slice(0,entry.name.indexOf(':')) : '') === xhtmlNamespace) };
+      if (!tag.selfClosing && !VOID_ELEMENTS.has(localName(tag.name)))
+        stack.push({ name: tag.name, bindings });
     }
-    if (tag.name === 'base' && !baseSelected && open.includes('head') && tag.attrs.has('href')) {
+  };
+  for (const {tag, namespace, inHead} of navigationTags()) {
+    if (namespace === xhtmlNamespace && localName(tag.name) === 'base' && !baseSelected && inHead && tag.attrs.has('href')) {
       try { base = new URL(decodeXmlEntities(tag.attrs.get('href')!), documentUrl); baseSelected = true; }
       catch { /* Invalid base URLs are ignored. */ }
     }
-    if (!tag.selfClosing && !VOID_ELEMENTS.has(localName(tag.name))) open.push(localName(tag.name));
   }
-  for (const tag of htmlTags(html, deadline)) {
-    if (tag.closing || (tag.name !== 'a' && tag.name !== 'area')) continue;
+  for (const {tag, namespace} of navigationTags()) {
+    if (namespace !== xhtmlNamespace) continue;
+    const tagLocalName = localName(tag.name);
+    if (tagLocalName !== 'a' && tagLocalName !== 'area') continue;
     const href = tag.attrs.get('href');
     if (href === undefined) continue;
     try {

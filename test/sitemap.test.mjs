@@ -161,6 +161,20 @@ test('a missing optional sitemap probe does not make filtered-empty inventory pa
   assert.ok(!found.warnings.join(' ').includes('/sitemap.xml could not be read'));
 });
 
+test('sitemap queue-limit omissions remain incomplete after all queued sitemaps are missing', async () => {
+  const requests=[];
+  const found=await discoverSitemap(origin,{...defaults,maxDocuments:1,allowEmpty:true},async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
+    const url=new URL(input); requests.push(url.pathname);
+    if(url.pathname==='/robots.txt')
+      return response('Sitemap: /missing-one.xml\nSitemap: /missing-two.xml\nSitemap: /skipped.xml');
+    return response('',404);
+  });
+  assert.equal(found.sitemapDocuments,0);
+  assert.equal(found.sitemapStatus,'incomplete');
+  assert.equal(found.coverage,'partial');
+  assert.ok(!requests.includes('/skipped.xml'));
+});
+
 test('falls back when every declared robots sitemap URL is rejected', async () => {
   const found=await discoverSitemap(origin,defaults,async()=>({state:'ok',detail:'HTTP 200'}),async input=>{
     const url=new URL(input);

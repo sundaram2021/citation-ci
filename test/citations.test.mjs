@@ -207,6 +207,18 @@ test('XHTML self-closing scripts do not hide later navigation links', async t =>
   assert.deepEqual(links,[new URL('/docs/visible',origin).href]);
 });
 
+test('namespace-prefixed XHTML navigation links are discovered', async t => {
+  const body='<xhtml:html xmlns:xhtml="http://www.w3.org/1999/xhtml"><xhtml:head>'+
+    '<xhtml:base href="/docs/"/></xhtml:head><xhtml:body><xhtml:a href="guide">Guide</xhtml:a>'+
+    '<xhtml:area href="map"/></xhtml:body></xhtml:html>';
+  t.mock.method(globalThis,'fetch',async()=>new Response(body,{headers:{'content-type':'application/xhtml+xml'}}));
+  const links=[];
+  await inspectDocument([new URL('/index',origin)],origin,{
+    onDocumentLinks:(_documentUrl,link)=>{links.push(link.href);return true;}
+  });
+  assert.deepEqual(links,[new URL('/docs/guide',origin).href,new URL('/docs/map',origin).href]);
+});
+
 test('prefixed XHTML scripts and script strings keep later headings', async t => {
   const bodies = [
     '<html xmlns="http://www.w3.org/1999/xhtml"><body><xhtml:script>var x = 1;</xhtml:script><h2 id="after">A</h2></body></html>',

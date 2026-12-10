@@ -33,6 +33,10 @@ test('normalizes percent-encoded unreserved characters and preserves encoded res
   assert.equal(allows(rules,'/reserved/part'),true);
 });
 
+test('matches supplementary Unicode characters in robots rules',()=>{
+  assert.equal(allows('User-agent: *\nDisallow: /emoji/😀','/emoji/%F0%9F%98%80'),false);
+});
+
 test('matches robots rules against the path component while preserving query-bearing URLs',()=>{
   const policy=parseRobots('User-agent: *\nDisallow: /docs/private');
   assert.equal(robotsAllows(new URL('https://docs.example/docs/private?draft=1'),policy),false);
