@@ -7,6 +7,8 @@ export type Source = { repo: string; commit: string; path: string; line: number;
 export type Citation = { url: URL; count: number; engines: Set<string>; sources?: Source[] };
 
 export const MAX_ANCHOR_ID_LENGTH = 2048;
+// Findings produced when crawl policy (robots.txt, origin, or path scope) prevented a request.
+export const BLOCKED_DETAIL = 'request blocked by crawl policy';
 
 export function site(value: string): URL {
   const url = new URL(value);
@@ -82,6 +84,7 @@ function staticDocument(html: string, mode: 'headings' | 'all', navigation = tru
   const stack: { node: DefaultTreeAdapterTypes.Node; inHeading: boolean; inHead: boolean }[] =
     [{ node: root, inHeading: false, inHead: false }];
   let base: URL | undefined;
+  let baseSeen = false;
   let processed = 0;
   while (stack.length) {
     if ((processed++ & 255) === 0 && deadline !== undefined && Date.now() >= deadline)
@@ -92,8 +95,13 @@ function staticDocument(html: string, mode: 'headings' | 'all', navigation = tru
     if (element) {
       if (navigation && element.tagName === 'base' && inHead) {
         const href = element.attrs.find(attr => attr.name === 'href')?.value;
-        if (href !== undefined && documentUrl && !base) {
-          try { base = new URL(href, documentUrl); } catch { /* Invalid base URLs are ignored. */ }
+        if (href !== undefined && documentUrl && !baseSeen) {
+          baseSeen = true;
+          try {
+            const candidate = new URL(href, documentUrl);
+            // Browsers fall back to the document URL for data:, javascript:, and other non-fetchable bases.
+            if (candidate.protocol === 'http:' || candidate.protocol === 'https:') base = candidate;
+          } catch { /* Invalid base URLs are ignored. */ }
         }
       }
       for (const attr of element.attrs) {
@@ -271,29 +279,51 @@ function xmlNavigationLinks(html: string, documentUrl: URL, deadline: number | u
   let base = new URL(documentUrl);
   let baseSelected = false;
   const navigationTags = function* () {
-    const stack: { name: string; bindings: Map<string, string> }[] = [];
+    // Namespace bindings are mutated in place and scoped by push/pop, so deeply nested documents
+    // never copy the inherited map per element.
+    const stack: { name: string; namespace: string; head: boolean; changes: [string, string | undefined][] }[] = [];
+    const bindings = new Map<string, string>();
+    let openHeads = 0;
+    const restore = (changes: [string, string | undefined][]) => {
+      for (const [prefix, previous] of changes) {
+        if (previous === undefined) bindings.delete(prefix);
+        else bindings.set(prefix, previous);
+      }
+    };
     for (const tag of htmlTags(html, deadline)) {
       if (tag.closing) {
         const index = stack.findLastIndex(entry => entry.name === tag.name);
-        if (index >= 0) stack.length = index;
+        if (index >= 0) while (stack.length > index) {
+          const closed = stack.pop()!;
+          if (closed.head) openHeads--;
+          restore(closed.changes);
+        }
         continue;
       }
-      const bindings = new Map(stack.at(-1)?.bindings);
+      const changes: [string, string | undefined][] = [];
       for (const [name, value] of tag.attrs) {
-        if (name === 'xmlns') bindings.set('', value);
-        else if (name.startsWith('xmlns:')) bindings.set(name.slice(6), value);
+        const declared = name === 'xmlns' ? '' : name.startsWith('xmlns:') ? name.slice(6) : undefined;
+        if (declared === undefined) continue;
+        changes.push([declared, bindings.get(declared)]);
+        bindings.set(declared, value);
       }
       const prefix = tag.name.includes(':') ? tag.name.slice(0, tag.name.indexOf(':')) : '';
-      yield { tag, namespace: bindings.get(prefix) ?? '', inHead: stack.some(entry =>
-        localName(entry.name) === 'head' && entry.bindings.get(entry.name.includes(':') ? entry.name.slice(0,entry.name.indexOf(':')) : '') === xhtmlNamespace) };
-      if (!tag.selfClosing && !VOID_ELEMENTS.has(localName(tag.name)))
-        stack.push({ name: tag.name, bindings });
+      const namespace = bindings.get(prefix) ?? '';
+      yield { tag, namespace, inHead: openHeads > 0 };
+      const local = localName(tag.name);
+      if (tag.selfClosing || VOID_ELEMENTS.has(local)) { restore(changes); continue; }
+      const head = local === 'head' && namespace === xhtmlNamespace;
+      stack.push({ name: tag.name, namespace, head, changes });
+      if (head) openHeads++;
     }
   };
   for (const {tag, namespace, inHead} of navigationTags()) {
     if (namespace === xhtmlNamespace && localName(tag.name) === 'base' && !baseSelected && inHead && tag.attrs.has('href')) {
-      try { base = new URL(decodeXmlEntities(tag.attrs.get('href')!), documentUrl); baseSelected = true; }
-      catch { /* Invalid base URLs are ignored. */ }
+      baseSelected = true;
+      try {
+        const candidate = new URL(decodeXmlEntities(tag.attrs.get('href')!), documentUrl);
+        if (candidate.protocol === 'http:' || candidate.protocol === 'https:') base = candidate;
+      } catch { /* Invalid base URLs are ignored. */ }
     }
   }
   for (const {tag, namespace} of navigationTags()) {
@@ -351,7 +381,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
       if (visited.has(current.href)) return all('broken', 'redirect loop');
       visited.add(current.href);
       if (policy.beforeRequest && !await policy.beforeRequest(new URL(current)))
-        return all('unknown', 'request blocked by crawl policy');
+        return all('unknown', BLOCKED_DETAIL);
       const res = await fetch(current, { redirect: 'manual', signal, headers: policy.headers });
       try {
         if ([301, 302, 303, 307, 308].includes(res.status)) {
@@ -422,7 +452,7 @@ export async function inspectDocument(citations: URL[], origin: URL, policy: Che
                 }
                 policy.anchorSink.add(id);
               }
-              if (policy.anchorFindingSink && overrideHash !== undefined && !ids) ids = anchorIds(body, 'all', false, policy.deadline);
+              if (policy.anchorFindingSink && overrideHash !== undefined && !ids) ids = anchorIds(body, 'all', xml, policy.deadline);
             }
             if (xml && policy.onDocumentLinks) {
               const documentUrl = new URL(current);

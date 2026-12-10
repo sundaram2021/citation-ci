@@ -329,3 +329,42 @@ test('automatic discovery reports missing sitemap before falling back to crawlin
     await rm(outputDir,{recursive:true,force:true});
   }
 });
+
+test('robots-blocked sitemap baselines never report comparison-complete',async()=>{
+  const outputDir=await mkdtemp(join(tmpdir(),'citation-ci-blocked-'));
+  try {
+    const outputFile=join(outputDir,'github-output');
+    const transport=`import {createServer} from 'node:http';
+      const hits=[];
+      let origin='';
+      const server=createServer((req,res)=>{
+        hits.push(req.url);
+        if(req.url==='/robots.txt'){res.writeHead(200,{'content-type':'text/plain'});res.end('User-agent: *\\nDisallow: /');return;}
+        if(req.url==='/sitemap.xml'){res.writeHead(200,{'content-type':'application/xml'});res.end('<urlset><url><loc>'+origin+'/</loc></url></urlset>');return;}
+        res.writeHead(404).end();
+      });
+      await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+      server.unref();
+      origin='http://127.0.0.1:'+server.address().port;
+      process.argv[process.argv.indexOf('--production')+1]=origin;
+      process.argv[process.argv.indexOf('--preview')+1]='https://preview.test';
+      globalThis.fetch=async input=>{hits.push('fetch '+new URL(input).href);throw new Error('unexpected fetch');};
+      process.on('exit',()=>process.stdout.write('\\nHITS:'+JSON.stringify(hits)+'\\n'));`;
+    const init='data:text/javascript;base64,'+Buffer.from(transport).toString('base64');
+    const result=spawnSync(process.execPath,['--import',init,'src/cli.ts','--production','http://127.0.0.1:1',
+      '--preview','http://127.0.0.1:2','--auto-discover','--json'],
+    {encoding:'utf8',env:{...process.env,GITHUB_OUTPUT:outputFile}});
+    assert.equal(result.status,2,result.stderr+'\n'+result.stdout);
+    const [jsonText,hitsLine]=result.stdout.split('\nHITS:');
+    const data=JSON.parse(jsonText);
+    const hits=JSON.parse(hitsLine.trim());
+    assert.equal(data.discovery.sitemapStatus,'usable');
+    assert.equal(data.rows.length,1);
+    assert.equal(data.rows[0].verdict,'inconclusive');
+    assert.ok(!hits.some(hit=>hit.startsWith('fetch ')),JSON.stringify(hits));
+    const output=await readFile(outputFile,'utf8');
+    assert.match(output,/^comparison-complete=false$/m);
+  } finally {
+    await rm(outputDir,{recursive:true,force:true});
+  }
+});

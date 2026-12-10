@@ -126,6 +126,57 @@ test('cycles at the maximum crawl depth do not make coverage partial',async t=>{
   assert.equal(requests.filter(path=>path==='/').length,1);
 });
 
+test('a broken crawl seed never reports complete discovery',async t=>{
+  const {origin}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {status:404,contentType:'text/plain'};
+    if(url==='/') return {status:404};
+    return undefined;
+  });
+  const result=await discoverCrawl(origin,options(origin),inspector(origin));
+  assert.equal(result.coverage,'partial');
+  assert.equal(result.pages,1);
+  assert.ok(result.warnings.some(warning=>/crawl seed \/ could not be inspected: HTTP 404/.test(warning)),JSON.stringify(result.warnings));
+});
+
+test('does not fetch a redirect destination again when it links back to itself',async t=>{
+  const {origin,requests}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {status:404,contentType:'text/plain'};
+    if(url==='/') return {body:'<a href="/landing">landing</a>'};
+    if(url==='/landing') return {redirect:'/docs/'};
+    if(url==='/docs/') return {body:'<h1 id="docs">Docs</h1><a href="/docs/">self</a><a href="/docs/next">next</a>'};
+    if(url==='/docs/next') return {body:'<h1 id="next">Next</h1>'};
+    return undefined;
+  });
+  const result=await discoverCrawl(origin,options(origin),inspector(origin));
+  assert.equal(requests.filter(path=>path==='/docs/').length,1,JSON.stringify(requests));
+  assert.equal(requests.filter(path=>path==='/docs/next').length,1);
+  assert.ok(result.citations.some(citation=>citation.url.pathname==='/docs/next'));
+  assert.equal(result.coverage,'complete',JSON.stringify(result.warnings));
+});
+
+test('sitemap pages redirected into excluded paths do not seed the fallback crawl',async t=>{
+  const {origin,requests}=await fixture(t,url=>{
+    if(url==='/robots.txt') return {contentType:'text/plain',body:'Sitemap: /sitemap.xml'};
+    if(url==='/sitemap.xml') return {contentType:'application/xml',body:
+      `<urlset><url><loc>${origin.href}docs/ok</loc></url></urlset>`};
+    if(url==='/docs/ok') return {redirect:'/private/page'};
+    if(url==='/private/page') return {body:'<a href="/docs/from-private">leak</a>'};
+    if(url==='/docs/from-private') return {body:'<h1 id="leak">Leak</h1>'};
+    return undefined;
+  });
+  const deadline=Date.now()+5000;
+  const requestBudget={remaining:100};
+  const sitemap=await discoverSitemap(origin,{maxPages:100,maxDocuments:10,maxTotalAnchors:1000,maxDepth:10,concurrency:1,
+    requestTimeout:1000,discoveryTimeout:5000,deadline,requestBudget,includePaths:[],excludePaths:['/private/*'],
+    allowEmpty:true,collectLinks:true},inspector(origin));
+  assert.ok(!requests.includes('/private/page'));
+  assert.ok(!sitemap.links.has(new URL('/docs/ok',origin).href));
+  assert.equal(sitemap.baseline.get(new URL('/docs/ok',origin).href).detail,'request blocked by crawl policy');
+  await discoverCrawl(origin,options(origin,{deadline,requestBudget,excludePaths:['/private/*']}),inspector(origin),sitemap);
+  assert.ok(!requests.includes('/private/page'));
+  assert.ok(!requests.includes('/docs/from-private'),JSON.stringify(requests));
+});
+
 test('enforces crawl depth, page inspection and query-variant budgets',async t=>{
   const {origin,requests}=await fixture(t,url=>{
     if(url==='/robots.txt') return {status:404,contentType:'text/plain'};

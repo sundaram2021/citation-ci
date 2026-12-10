@@ -190,6 +190,7 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
   let urlLimitReported = false;
   let totalAnchorLimitReported = false;
   let anchorFailureReported = false;
+  let seedFailureReported = false;
 
   const queryVariants = new Map<string, Set<string>>();
   for (const href of pages.keys()) {
@@ -256,10 +257,10 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
       const knownLinks = links.get(item.url.href);
       if (knownLinks) return { ...item, scope, known: true, found: new Set<string>(), anchorFindings: new Map<string, Finding>(),
         result: baseline.get(item.url.href), outlinks: knownLinks, anchorLimit: false, anchorFailure: false,
-        invalidAnchor: false, linkLimit: false, documentResponse: undefined };
+        invalidAnchor: false, linkLimit: false, documentResponse: undefined, documentUrl: undefined };
       if (!remainingInspections) return { ...item, scope, known: false, found: new Set<string>(), anchorFindings: new Map<string, Finding>(),
         result: undefined, outlinks: [], anchorLimit: false, anchorFailure: false, invalidAnchor: false,
-        linkLimit: false, documentResponse: undefined };
+        linkLimit: false, documentResponse: undefined, documentUrl: undefined };
       remainingInspections--;
       inspected++;
       const found = new Set<string>();
@@ -270,6 +271,7 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
       let invalidAnchor = false;
       let linkLimit = false;
       let documentResponse: { isHtml: boolean; status: number } | undefined;
+      let documentUrl: string | undefined;
       const beforeRequest = async (target: URL) => {
         if (!sameOriginUrl(target, origin)) return false;
         if (!pathInCrawlScope(target.pathname, options.includePaths, includeMatchers, excludeMatchers, seedPaths).traversable)
@@ -296,14 +298,15 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
       };
       const remaining = deadline - Date.now();
       if (remaining <= 0) return { ...item, scope, known: false, found, anchorFindings, result: undefined, outlinks: [],
-        anchorLimit, anchorFailure, invalidAnchor, linkLimit, documentResponse: undefined };
+        anchorLimit, anchorFailure, invalidAnchor, linkLimit, documentResponse: undefined, documentUrl: undefined };
       const result = await inspect(item.url, found, AbortSignal.timeout(Math.min(options.requestTimeout, remaining)),
         () => { anchorLimit = true; }, anchorFindings, () => { anchorFailure = true; }, () => { invalidAnchor = true; },
-        () => { linkLimit = true; }, outlinks, beforeRequest, (_documentUrl, contentType, status) => {
+        () => { linkLimit = true; }, outlinks, beforeRequest, (finalDocumentUrl, contentType, status) => {
+          documentUrl = finalDocumentUrl.href;
           documentResponse = { isHtml: /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(contentType), status };
         });
       return { ...item, scope, known: false, found, anchorFindings, result, outlinks: [...outlinks],
-        anchorLimit, anchorFailure, invalidAnchor, linkLimit, documentResponse };
+        anchorLimit, anchorFailure, invalidAnchor, linkLimit, documentResponse, documentUrl };
     }));
 
     if (Date.now() >= deadline) {
@@ -315,6 +318,7 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
         coverage = 'partial';
         if (!linkLimitReported) { warnings.warn('per-document discovered HTML link inventory limit reached'); linkLimitReported = true; }
       }
+      let traversalLinks = item.outlinks;
       if (!item.known) {
         if (!item.result) {
           coverage = 'partial';
@@ -331,20 +335,39 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
           if (!citations.has(item.url.href))
             citations.set(item.url.href, { url: item.url, count: 1, engines: new Set() });
         }
-        if (item.outlinks.length) {
-          const retained: string[] = [];
-          for (const href of item.outlinks) {
-            if (totalLinks >= MAX_DISCOVERED_LINKS || totalLinkLength + href.length > MAX_RETAINED_URL_LENGTH) {
-              coverage = 'partial';
-              if (!linkLimitReported) { warnings.warn('discovered HTML link inventory limit reached'); linkLimitReported = true; }
-              break;
-            }
-            totalLinks++;
-            totalLinkLength += href.length;
-            retained.push(href);
+        if (item.result.state === 'broken' && item.depth === 0 && item.url.pathname === '/') {
+          // A broken sole seed leaves nothing to crawl; never report complete discovery for it.
+          coverage = 'partial';
+          if (!seedFailureReported) {
+            warnings.warn(`crawl seed / could not be inspected: ${item.result.detail}`);
+            seedFailureReported = true;
           }
-          links.set(item.url.href, retained);
-        } else links.set(item.url.href, []);
+        }
+        const retained: string[] = [];
+        for (const href of item.outlinks) {
+          if (totalLinks >= MAX_DISCOVERED_LINKS || totalLinkLength + href.length > MAX_RETAINED_URL_LENGTH) {
+            coverage = 'partial';
+            if (!linkLimitReported) { warnings.warn('discovered HTML link inventory limit reached'); linkLimitReported = true; }
+            break;
+          }
+          totalLinks++;
+          totalLinkLength += href.length;
+          retained.push(href);
+        }
+        links.set(item.url.href, retained);
+        traversalLinks = retained;
+        // Links to the final redirect destination are not fetched again: cache the inspected
+        // document under that URL and schedule it so it is not enqueued a second time.
+        if (item.documentUrl && item.documentUrl !== item.url.href) {
+          let finalUrl: URL | undefined;
+          try { finalUrl = new URL(item.documentUrl); } catch { /* Invalid final URLs cannot be scheduled. */ }
+          if (finalUrl && sameOriginUrl(finalUrl, origin) &&
+              pathInCrawlScope(finalUrl.pathname, options.includePaths, includeMatchers, excludeMatchers, seedPaths).traversable &&
+              !scheduled.has(finalUrl.href)) {
+            scheduled.add(finalUrl.href);
+            if (!links.has(finalUrl.href)) links.set(finalUrl.href, retained);
+          }
+        }
         if (item.anchorFailure) {
           coverage = 'partial';
           if (!anchorFailureReported) {
@@ -380,7 +403,7 @@ export async function discoverCrawl(origin: URL, options: CrawlOptions, inspect:
           }
         }
       }
-      for (const href of item.outlinks) {
+      for (const href of traversalLinks) {
         if (Date.now() >= deadline) { coverage = 'partial'; warnings.warn('discovery deadline reached while processing HTML links'); break; }
         let destination: URL;
         try { destination = new URL(href); } catch { continue; }

@@ -368,6 +368,10 @@ export async function discoverSitemap(origin: URL, options: SitemapOptions,
   const robotsGate = async (url: URL) => {
     if (Date.now() >= deadline) return false;
     if (url.origin !== origin.origin || url.username || url.password || url.href.length > MAX_LOCATION_LENGTH) return false;
+    // Sitemap pages are already filtered by path, but redirect hops must not leave that scope
+    // (their links would otherwise seed the fallback crawl from an excluded path).
+    if (matches(url.pathname, excludeMatchers) ||
+        (includeMatchers.length && !matches(url.pathname, includeMatchers))) return false;
     if (!robotsPolicy) { coverage = 'partial'; return false; }
     const cached = robotsDecisions.get(url.pathname);
     const allowed = cached ?? robotsAllows(url, robotsPolicy, deadline);

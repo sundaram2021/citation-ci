@@ -219,6 +219,47 @@ test('namespace-prefixed XHTML navigation links are discovered', async t => {
   assert.deepEqual(links,[new URL('/docs/guide',origin).href,new URL('/docs/map',origin).href]);
 });
 
+test('non-fetchable base URLs fall back to the document URL', async t => {
+  for (const base of ['data:text/html,<p>base</p>','javascript:void(0)']) {
+    const body=`<head><base href="${base}"></head><body><a href="guide">Guide</a></body>`;
+    t.mock.method(globalThis,'fetch',async()=>new Response(body,{headers:{'content-type':'text/html'}}));
+    const links=[];
+    await inspectDocument([new URL('/docs/page',origin)],origin,{
+      onDocumentLinks:(_documentUrl,link)=>{links.push(link.href);return true;}
+    });
+    assert.deepEqual(links,[new URL('/docs/guide',origin).href],base);
+    t.mock.restoreAll();
+  }
+});
+
+test('XHTML base URLs with non-fetchable schemes keep relative links on the document URL', async t => {
+  const body='<html xmlns="http://www.w3.org/1999/xhtml"><head><base href="data:text/html,x"/></head>'+
+    '<body><a href="guide">Guide</a></body></html>';
+  t.mock.method(globalThis,'fetch',async()=>new Response(body,{headers:{'content-type':'application/xhtml+xml'}}));
+  const links=[];
+  await inspectDocument([new URL('/docs/page',origin)],origin,{
+    onDocumentLinks:(_documentUrl,link)=>{links.push(link.href);return true;}
+  });
+  assert.deepEqual(links,[new URL('/docs/guide',origin).href]);
+});
+
+test('deeply nested XHTML namespace declarations stay within a linear scan', async t => {
+  const depth=20000;
+  let body='<html xmlns="http://www.w3.org/1999/xhtml"><body>';
+  for (let i=0;i<depth;i++) body+=`<d xmlns:p${i}="urn:example:${i}">`;
+  body+='<a href="/docs/deep">Deep</a>';
+  for (let i=0;i<depth;i++) body+='</d>';
+  body+='</body></html>';
+  t.mock.method(globalThis,'fetch',async()=>new Response(body,{headers:{'content-type':'application/xhtml+xml'}}));
+  const links=[];
+  const started=performance.now();
+  await inspectDocument([new URL('/docs/page',origin)],origin,{
+    onDocumentLinks:(_documentUrl,link)=>{links.push(link.href);return true;}
+  });
+  assert.deepEqual(links,[new URL('/docs/deep',origin).href]);
+  assert.ok(performance.now()-started<10000,`took ${performance.now()-started}ms`);
+});
+
 test('prefixed XHTML scripts and script strings keep later headings', async t => {
   const bodies = [
     '<html xmlns="http://www.w3.org/1999/xhtml"><body><xhtml:script>var x = 1;</xhtml:script><h2 id="after">A</h2></body></html>',

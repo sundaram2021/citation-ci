@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
 import { appendFile, writeFile } from 'node:fs/promises';
-import { inspectDocument, site, verdict } from './check.ts';
+import { BLOCKED_DETAIL, inspectDocument, site, verdict } from './check.ts';
 import { inventory } from './inventory.ts';
 import { discover } from './discover.ts';
 import { previewForCommit } from './vercel.ts';
@@ -121,9 +121,11 @@ async function main() {
           target.hash = '';
           if (!['http:', 'https:'].includes(target.protocol) || target.origin !== production.origin ||
               target.username || target.password) return true;
+          // Out-of-scope links are never crawled, so they must not exhaust the per-document budget.
+          if (!pathInCrawlScope(target.pathname, discoveryOptions.includePaths, includeMatchers,
+            excludeMatchers, crawlSeedPaths).traversable) return true;
           if (target.href.length > 8192) {
-            if (pathInCrawlScope(target.pathname, discoveryOptions.includePaths, includeMatchers,
-              excludeMatchers, crawlSeedPaths).traversable) onLinkLimit();
+            onLinkLimit();
             return true;
           }
           if (discoveredLinks.has(target.href)) return true;
@@ -174,8 +176,11 @@ async function main() {
   async function worker() {
     for (const indexes of pending) {
       const urls = indexes.map(i => citations[i].url);
-      const missingProductionBaselines = Boolean(autoDiscovery && indexes.every(i =>
-        !autoDiscovery!.baseline.has(citations[i].url.href)));
+      // A policy-blocked baseline was never compared, so it must not report comparison-complete.
+      const missingProductionBaselines = Boolean(autoDiscovery && indexes.every(i => {
+        const baselineFinding = autoDiscovery!.baseline.get(citations[i].url.href);
+        return !baselineFinding || baselineFinding.detail === BLOCKED_DETAIL;
+      }));
       let previewFindings: Promise<Finding[]>;
       if (missingProductionBaselines) {
         previewFindings = Promise.resolve(indexes.map(() => ({
