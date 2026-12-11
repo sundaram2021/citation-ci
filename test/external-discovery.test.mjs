@@ -459,6 +459,30 @@ test('robots deadline exhaustion during generation writes partial coverage', asy
   assert.match(await readFile(join(dir, 'output'), 'utf8'), /discovery-complete=false/);
 });
 
+test('unreadable robots.txt preserves retained inventory targets', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-robots-unreadable-retained-'));
+  const production = await startProduction({robots: 503});
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  const reference = {provider: 'github', repository: 'acme/docs', commit, path: 'README.md', line: 1,
+    permalink: `https://github.com/acme/docs/blob/${commit}/README.md#L1`, verifiedAt: '2026-12-10T00:00:00.000Z'};
+  await writeFile(inventoryFile, JSON.stringify({
+    schemaVersion: 1, productionOrigin: production.origin + '/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'sitemap', coverage: 'complete'},
+      github: {coverage: 'complete', verifiedAt: '2026-12-10T00:00:00.000Z', scopes: ['org:acme']}},
+    targets: [{url: '/extra', discoverySources: ['github'], references: [reference]}]
+  }));
+  const result = await run(dir, transport(production.origin, {links: [`[Keys](${production.origin}/guide#keys)`]}),
+    production.origin, ['--output', inventoryFile, '--json']);
+  assert.equal(result.status, 2, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.external.warnings.some(warning => /robots.txt could not be read/.test(warning)));
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  assert.ok(inventory.targets.some(target => target.url === '/extra'));
+  assert.equal(inventory.discovery.github.coverage, 'partial');
+  assert.equal(inventory.discovery.production.coverage, 'partial');
+});
+
 test('retained automatic inventories keep explicit #top anchor verification', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'external-retained-top-'));
   const production = await startProduction({topAnchor: true});

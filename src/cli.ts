@@ -217,22 +217,24 @@ async function main() {
     ...(values['github-repo'] ? [`repo:${values['github-repo']}`] : [])];
   let filteredExternal = 0;
   let robotsFiltered = 0;
+  let robotsUnknown = 0;
   let robotsDeadlineExhausted = 0;
   const externalRobotsPolicy = autoDiscovery?.robots.state === 'available' && autoDiscovery.robots.text !== undefined ?
     parseRobots(autoDiscovery.robots.text, undefined, discoveryDeadline) : undefined;
-  // Robots rules apply whenever automatic discovery produced a readable robots.txt; otherwise they are unknown.
-  const externalRobots = (url: URL): 'allowed' | 'denied' | 'deadline' => {
+  // Robots rules apply whenever automatic discovery produced a readable robots.txt; an unreadable file is not a denial.
+  const externalRobots = (url: URL): 'allowed' | 'denied' | 'deadline' | 'unavailable' => {
     if (!autoDiscovery || autoDiscovery.robots.state === 'missing') return 'allowed';
-    if (!externalRobotsPolicy) return 'denied';
+    if (!externalRobotsPolicy) return 'unavailable';
     const decision = robotsAllows(url, externalRobotsPolicy, discoveryDeadline);
     return decision === undefined ? 'deadline' : decision ? 'allowed' : 'denied';
   };
   // Retained inventory targets must satisfy the same path and robots rules as fresh external references.
-  // A deadline-exhausted robots evaluation is inconclusive, so historical entries are preserved rather than deleted.
-  const retainedTargetAllowed = (url: URL): 'allowed' | 'denied' | 'deadline' => {
+  // Inconclusive robots evaluations (unreadable file or exhausted deadline) preserve historical entries.
+  const retainedTargetAllowed = (url: URL): 'allowed' | 'denied' | 'deadline' | 'unavailable' => {
     if (!pathInCrawlScope(url.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) return 'denied';
     const robots = externalRobots(url);
     if (robots === 'deadline') robotsDeadlineExhausted++;
+    if (robots === 'unavailable') robotsUnknown++;
     return robots;
   };
   if (external) {
@@ -271,6 +273,7 @@ async function main() {
       if (robots !== 'allowed') {
         // An expired deadline is not a robots denial; it must fail closed and mark coverage partial.
         if (robots === 'deadline') robotsDeadlineExhausted++;
+        else if (robots === 'unavailable') robotsUnknown++;
         else robotsFiltered++;
         continue;
       }
@@ -294,6 +297,7 @@ async function main() {
   }
   if (filteredExternal) externalWarnings.push(`${filteredExternal} external target(s) outside the configured include/exclude paths were ignored`);
   if (robotsFiltered) externalWarnings.push(`${robotsFiltered} external target(s) disallowed by robots.txt were ignored`);
+  if (robotsUnknown) externalWarnings.push(`${robotsUnknown} external target(s) were skipped because robots.txt could not be read`);
   if (sensitiveTargets.size) externalWarnings.push(`${sensitiveTargets.size} target(s) with sensitive query parameters were excluded from the inventory`);
   // A refresh must still compare retained inventory targets that current discovery no longer finds.
   if (preview && existingInventory) {
@@ -459,13 +463,16 @@ async function main() {
       externalWarnings.push(`${retainedFiltered} retained external target(s) disallowed by current path or robots.txt rules were dropped`);
     const mergeSources = new Map([...loadedSources].filter(([url, sources]) =>
       !sources.includes('github') || retainedTargetAllowed(new URL(url, production)) !== 'denied'));
-    // Robots evaluation that exhausted the shared deadline is inconclusive: record it before writing the inventory.
-    if (robotsDeadlineExhausted && autoDiscovery) {
+    // Robots evaluation that was inconclusive (unreadable file or exhausted deadline) is recorded before writing.
+    if ((robotsDeadlineExhausted || robotsUnknown) && autoDiscovery) {
       autoDiscovery.coverage = 'partial';
       if (externalDiscovery) externalDiscovery.coverage = 'partial';
-      if (autoDiscovery.warnings.length < 50 &&
-          !autoDiscovery.warnings.includes('external target robots evaluation exceeded the discovery deadline'))
-        autoDiscovery.warnings.push('external target robots evaluation exceeded the discovery deadline');
+      const deadlineWarning = 'external target robots evaluation exceeded the discovery deadline';
+      const unknownWarning = 'robots.txt could not be read; external targets were not verified';
+      if (robotsDeadlineExhausted && autoDiscovery.warnings.length < 50 && !autoDiscovery.warnings.includes(deadlineWarning))
+        autoDiscovery.warnings.push(deadlineWarning);
+      if (robotsUnknown && autoDiscovery.warnings.length < 50 && !autoDiscovery.warnings.includes(unknownWarning))
+        autoDiscovery.warnings.push(unknownWarning);
     }
     const savedProduction = loadedDiscovery?.production;
     const productionUpdate = autoDiscovery ? { method: autoDiscovery.method, coverage: autoDiscovery.coverage } :
@@ -500,12 +507,15 @@ async function main() {
     console.error(`Citation inventory: ${values.output} (${stats.newTargets} new targets, ${stats.existingTargets} retained targets, ${stats.verifiedReferences} verified references, ${stats.retainedReferences} retained references)`);
   }
   // Robots evaluations outside inventory merging (for example preview refresh retention) also invalidate coverage.
-  if (robotsDeadlineExhausted && autoDiscovery) {
+  if ((robotsDeadlineExhausted || robotsUnknown) && autoDiscovery) {
     autoDiscovery.coverage = 'partial';
     if (externalDiscovery) externalDiscovery.coverage = 'partial';
-    const warning = 'external target robots evaluation exceeded the discovery deadline';
-    if (autoDiscovery.warnings.length < 50 && !autoDiscovery.warnings.includes(warning))
-      autoDiscovery.warnings.push(warning);
+    const deadlineWarning = 'external target robots evaluation exceeded the discovery deadline';
+    const unknownWarning = 'robots.txt could not be read; external targets were not verified';
+    if (robotsDeadlineExhausted && autoDiscovery.warnings.length < 50 && !autoDiscovery.warnings.includes(deadlineWarning))
+      autoDiscovery.warnings.push(deadlineWarning);
+    if (robotsUnknown && autoDiscovery.warnings.length < 50 && !autoDiscovery.warnings.includes(unknownWarning))
+      autoDiscovery.warnings.push(unknownWarning);
   }
   const externalSummary = externalDiscovery ? `; external github: ${externalDiscovery.stats.references} verified references in ${externalDiscovery.stats.files} files across ${externalDiscovery.stats.repositories} repositories (${externalDiscovery.coverage} coverage)` : '';
   // Coverage from the input file or the retained output inventory stays relevant unless fresh discovery supersedes it.
