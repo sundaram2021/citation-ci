@@ -101,6 +101,22 @@ test('reports truncation when retained and new references exceed the per-target 
   assert.equal(inventory.targets[0].references.length, 100);
 });
 
+test('keeps the newer verification when merging an older snapshot', () => {
+  const newer = reference('docs/guide.md', 3, {verifiedAt: '2026-12-11T00:00:00.000Z'});
+  const existing = parseInventoryJson(JSON.stringify(base({
+    targets: [{url: '/guide#keys', discoverySources: ['github'], references: [newer]}]
+  })), site);
+  const {inventory} = mergeInventory(existing, site, {
+    references: new Map([['/guide#keys', [reference('docs/guide.md', 3)]]]), productionTargets: new Set(), now
+  });
+  assert.equal(inventory.targets[0].references[0].verifiedAt, '2026-12-11T00:00:00.000Z');
+  const replaced = mergeInventory(existing, site, {
+    references: new Map([['/guide#keys', [reference('docs/guide.md', 3, {verifiedAt: '2026-12-12T00:00:00.000Z'})]]]),
+    productionTargets: new Set(), now
+  }).inventory;
+  assert.equal(replaced.targets[0].references[0].verifiedAt, '2026-12-12T00:00:00.000Z');
+});
+
 test('carries saved discovery sources for loaded targets', () => {
   const {inventory} = mergeInventory(undefined, site, {
     production: {method: 'sitemap', coverage: 'complete'},

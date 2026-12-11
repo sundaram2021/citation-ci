@@ -39,7 +39,8 @@ async function startProduction({robots = 200, robotsBody = 'User-agent: *\nAllow
   return {origin, requests, close: () => new Promise(resolve => server.close(resolve))};
 }
 
-function transport(origin, {items, unauthorized, extraFragments = false, links, previewOrigin} = {}) {
+function transport(origin, {items, unauthorized, extraFragments = false, links, previewOrigin, searchDelay = 0,
+  contentDelay = 0} = {}) {
   const readme = (links ?? [
     `[Keys](${origin}/guide#keys)`,
     `[Keys again](${origin}/guide#keys)`,
@@ -60,11 +61,13 @@ function transport(origin, {items, unauthorized, extraFragments = false, links, 
       if (${unauthorized ? 'true' : 'false'}) return new Response('{}', {status: 401});
       if (auth !== 'Bearer g') throw new Error('missing GitHub token');
       if (url.pathname === '/search/code') {
+        ${searchDelay ? `await new Promise(resolve => setTimeout(resolve, ${searchDelay}));` : ''}
         if (url.searchParams.get('q') !== '"127.0.0.1" in:file org:acme') throw new Error('unexpected query ' + url.searchParams.get('q'));
         return Response.json({total_count: ${search.length}, incomplete_results: false, items: ${JSON.stringify(search)}});
       }
       if (url.pathname === '/repos/acme/docs/commits/HEAD') return Response.json({sha: '${commit}'});
       if (url.pathname === '/repos/acme/docs/contents/README.md') {
+        ${contentDelay ? `await new Promise(resolve => setTimeout(resolve, ${contentDelay}));` : ''}
         if (url.searchParams.get('ref') !== '${commit}') throw new Error('unpinned content request');
         return Response.json({type: 'file', encoding: 'base64', size: ${Buffer.byteLength(readme)},
           sha: '${blob}', content: ${JSON.stringify(Buffer.from(readme).toString('base64'))}});
@@ -418,6 +421,62 @@ test('refresh drops retained external targets newly disallowed by robots.txt', a
   assert.ok(report.external.warnings.some(warning => /retained external target\(s\) disallowed/.test(warning)));
   const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
   assert.ok(inventory.targets.every(target => target.url !== '/extra'));
+});
+
+test('robots deadline exhaustion preserves retained inventory targets', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-robots-deadline-retained-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  const reference = {provider: 'github', repository: 'acme/docs', commit, path: 'README.md', line: 1,
+    permalink: `https://github.com/acme/docs/blob/${commit}/README.md#L1`, verifiedAt: '2026-12-10T00:00:00.000Z'};
+  await writeFile(inventoryFile, JSON.stringify({
+    schemaVersion: 1, productionOrigin: production.origin + '/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'sitemap', coverage: 'complete'},
+      github: {coverage: 'complete', verifiedAt: '2026-12-10T00:00:00.000Z', scopes: ['org:acme']}},
+    targets: [{url: '/extra', discoverySources: ['github'], references: [reference]}]
+  }));
+  const result = await run(dir, transport(production.origin, {items: [], searchDelay: 1500}), production.origin,
+    ['--discovery-timeout', '1000', '--output', inventoryFile, '--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  assert.ok(inventory.targets.some(target => target.url === '/extra'));
+  assert.equal(inventory.discovery.github.coverage, 'partial');
+  assert.equal(inventory.discovery.production.coverage, 'partial');
+});
+
+test('robots deadline exhaustion during generation writes partial coverage', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-robots-deadline-generation-'));
+  const production = await startProduction();
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  const result = await run(dir, transport(production.origin, {contentDelay: 1500}), production.origin,
+    ['--discovery-timeout', '1000', '--output', inventoryFile, '--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  assert.equal(inventory.discovery.github.coverage, 'partial');
+  assert.equal(inventory.discovery.production.coverage, 'partial');
+  assert.match(await readFile(join(dir, 'output'), 'utf8'), /discovery-complete=false/);
+});
+
+test('retained automatic inventories keep explicit #top anchor verification', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-retained-top-'));
+  const production = await startProduction({topAnchor: true});
+  const preview = await startProduction({topAnchor: false});
+  t.after(async () => { await production.close(); await preview.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  await writeFile(inventoryFile, JSON.stringify({
+    schemaVersion: 1, productionOrigin: production.origin + '/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'sitemap', coverage: 'complete'}},
+    targets: [{url: '/guide#top', discoverySources: ['sitemap'], references: []}]
+  }));
+  const citations = join(dir, 'citations.txt');
+  await writeFile(citations, `${production.origin}/extra\n`);
+  const result = await spawnCli(['src/cli.ts', '--production', production.origin, '--preview', preview.origin,
+    '--file', citations, '--output', inventoryFile, '--json'], {...process.env, GITHUB_OUTPUT: join(dir, 'output')});
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.rows.find(row => row.path === '/guide#top').verdict, 'regression');
 });
 
 test('external baselines follow redirects through in-scope ancestor corridors', async t => {

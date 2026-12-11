@@ -296,7 +296,9 @@ export function mergeInventory(existing: JsonInventory | undefined, site: URL, u
       if (verified.has(identityOf(url, ref))) continue;
       verified.add(identityOf(url, ref));
       stats.verifiedReferences++;
-      byIdentity.set(identity, ref);
+      // An older snapshot must never roll back a newer verification of the same source location.
+      const previous = byIdentity.get(identity);
+      if (!previous || Date.parse(ref.verifiedAt) >= Date.parse(previous.verifiedAt)) byIdentity.set(identity, ref);
     }
     const mergedReferences = [...byIdentity.values()].sort(compareReferences);
     if (mergedReferences.length > MAX_REFERENCES_PER_TARGET) stats.truncatedReferences++;
