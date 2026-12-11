@@ -11,9 +11,9 @@ const commit = 'd'.repeat(40);
 const blob = 'e'.repeat(40);
 
 async function startProduction({robots = 200, robotsBody = 'User-agent: *\nAllow: /\n', topAnchor = false,
-  extraBody = '<p>Extra</p>', sitemapPath = '/guide', corridor = false} = {}) {
+  extraBody = '<p>Extra</p>', sitemapPath = '/guide', corridor = false, sitemapDelay = 0} = {}) {
   const requests = [];
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     const path = new URL(request.url, 'http://127.0.0.1').pathname;
     requests.push(path);
     if (path === '/robots.txt') {
@@ -21,6 +21,7 @@ async function startProduction({robots = 200, robotsBody = 'User-agent: *\nAllow
       response.writeHead(200, {'content-type': 'text/plain'}); response.end(robotsBody); return;
     }
     if (path === '/sitemap.xml') {
+      if (sitemapDelay) await new Promise(resolve => setTimeout(resolve, sitemapDelay));
       response.writeHead(200, {'content-type': 'application/xml'});
       response.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}${sitemapPath}</loc></url></urlset>`);
       return;
@@ -477,6 +478,19 @@ test('robots deadline exhaustion during generation writes partial coverage', asy
   assert.equal(inventory.discovery.github.coverage, 'partial');
   assert.equal(inventory.discovery.production.coverage, 'partial');
   assert.match(await readFile(join(dir, 'output'), 'utf8'), /discovery-complete=false/);
+});
+
+test('GitHub discovery shares the production discovery deadline', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-shared-deadline-'));
+  const production = await startProduction({sitemapDelay: 800});
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  const result = await run(dir, transport(production.origin, {searchDelay: 400}), production.origin,
+    ['--discovery-timeout', '1000', '--output', inventoryFile, '--json']);
+  // The GitHub phase must not receive a fresh budget after production discovery consumed the shared deadline.
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /refusing to generate an empty inventory/);
+  await assert.rejects(readFile(inventoryFile));
 });
 
 test('unreadable robots.txt preserves retained inventory targets', async t => {

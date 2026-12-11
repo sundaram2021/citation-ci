@@ -241,7 +241,8 @@ async function main() {
     try {
       externalDiscovery = await discoverExternal(production, {
         org: values['github-org'], repo: values['github-repo'], maxResults: githubMaxResults, maxRequests: githubMaxRequests,
-        requestTimeout, deadline: Date.now() + discoveryTimeout
+        // Production discovery, GitHub search, and baseline fallback share one overall budget.
+        requestTimeout, deadline: discoveryDeadline
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'GitHub external discovery failed';
