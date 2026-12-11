@@ -144,6 +144,8 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
     if (!response.ok) throw new Error(`${label} returned HTTP ${response.status}`);
     return response.json();
   }
+  // Credential failures must surface instead of being recorded as skipped files or partial coverage.
+  const fatal = (error: unknown) => error instanceof Error && /authentication failed|is forbidden/.test(error.message);
 
   const candidates = new Map<string, Candidate>();
   const host = site.hostname;
@@ -244,6 +246,7 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
       try { commit = await commitFor(candidate.repository); }
       catch (error) {
         if (error instanceof BudgetReached) { stopped = true; partial(error.message); return; }
+        if (fatal(error)) throw error;
         failedRepositories.add(candidate.repository);
         stats.skippedFiles++;
         partial(`${candidate.repository} could not be resolved: ${error instanceof Error ? error.message : 'request failed'}`);
@@ -256,6 +259,7 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
           `GitHub file ${candidate.repository}/${candidate.path}`);
       } catch (error) {
         if (error instanceof BudgetReached) { stopped = true; partial(error.message); return; }
+        if (fatal(error)) throw error;
         stats.skippedFiles++;
         partial(`${candidate.repository}/${candidate.path} could not be read: ${error instanceof Error ? error.message : 'request failed'}`);
         continue;

@@ -123,10 +123,12 @@ function reference(raw: unknown): JsonReference {
   const permalink = boundedString(raw.permalink, 'reference permalink', MAX_PERMALINK_LENGTH);
   let link: URL;
   try { link = new URL(permalink); } catch { fail('reference permalink is not a valid URL'); }
-  const prefix = `/${repository}/blob/${commit}/`;
+  // The visible repository/path/line label must match the immutable link reviewers are sent to.
+  const expectedPath = `/${repository}/blob/${commit}/${path.split('/').map(encodeURIComponent).join('/')}`;
+  const expectedHash = line === undefined ? '' : `#L${line}`;
   if (link.protocol !== 'https:' || link.hostname !== 'github.com' || link.username || link.password ||
-      !link.pathname.startsWith(prefix) || link.search || link.hash && !/^#L[1-9]\d{0,9}$/.test(link.hash))
-    fail('reference permalink must be an immutable github.com blob link for the same repository and commit');
+      link.pathname !== expectedPath || link.search || link.hash !== expectedHash)
+    fail('reference permalink must link to the reference path and line in the same repository and commit');
   return { provider: 'github', repository, commit, path, line, permalink, verifiedAt: isoDate(raw.verifiedAt, 'reference verifiedAt') };
 }
 
@@ -238,6 +240,24 @@ export function referenceSource(item: JsonReference): Source {
 export async function readInventoryJson(site: URL, file: string) {
   const inventory = parseInventoryJson(await readBounded(file), site);
   return { inventory, citations: inventoryCitations(inventory, site) };
+}
+
+export async function readInventoryJsonLenient(site: URL, file: string) {
+  const text = await readBounded(file);
+  try {
+    return parseInventoryJson(text, site);
+  } catch (error) {
+    if (!(error instanceof Error) || !/credential-like query parameters/.test(error.message)) throw error;
+    let raw: unknown;
+    try { raw = JSON.parse(text); } catch { throw error; }
+    if (!isObject(raw) || !Array.isArray(raw.targets)) throw error;
+    // Legacy snapshots may still contain credential-bearing targets; drop them instead of aborting a refresh.
+    raw.targets = raw.targets.filter(item => {
+      if (!isObject(item) || typeof item.url !== 'string') return true;
+      try { return !isSensitiveTarget(new URL(item.url, site)); } catch { return true; }
+    });
+    return parseInventoryJson(JSON.stringify(raw), site);
+  }
 }
 
 export async function writeInventoryJson(file: string, inventory: JsonInventory, site: URL) {

@@ -360,6 +360,26 @@ test('a file input merges into an existing output inventory', async t => {
   assert.deepEqual(inventory.targets.map(target => target.url), ['/guide', '/legacy-only']);
 });
 
+test('refreshing drops legacy sensitive targets from the output inventory', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-sensitive-output-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const citations = join(dir, 'citations.txt');
+  await writeFile(citations, 'https://docs.test/guide\n');
+  const output = join(dir, 'existing.json');
+  await writeFile(output, JSON.stringify({
+    schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'file', coverage: 'complete'}},
+    targets: [{url: '/legacy?token=hidden', discoverySources: ['file'], references: []},
+      {url: '/guide', discoverySources: ['file'], references: []}]
+  }));
+  const result = await spawnCli(['src/cli.ts', '--production', 'https://docs.test', '--file', citations,
+    '--output', output, '--json'], {...process.env});
+  assert.equal(result.status, 0, result.stderr);
+  const inventory = parseInventoryJson(await readFile(output, 'utf8'), new URL('https://docs.test'));
+  assert.deepEqual(inventory.targets.map(target => target.url), ['/guide']);
+  assert.doesNotMatch(await readFile(output, 'utf8'), /hidden/);
+});
+
 test('comparison-only runs without GitHub references do not throw', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'external-empty-comparison-'));
   const production = await startProduction();

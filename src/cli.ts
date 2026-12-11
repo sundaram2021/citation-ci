@@ -9,7 +9,7 @@ import { discoverSitemap } from './sitemap.ts';
 import { discoverCrawl } from './crawl.ts';
 import { compilePathMatchers, pathInCrawlScope } from './path-filter.ts';
 import { parseRobots, robotsAllows } from './robots.ts';
-import { isSensitiveTarget, mergeInventory, readInventoryJson, referenceSource, relativeTarget, writeInventoryJson } from './inventory-json.ts';
+import { isSensitiveTarget, mergeInventory, readInventoryJsonLenient, referenceSource, relativeTarget, writeInventoryJson } from './inventory-json.ts';
 import type { SitemapResult } from './sitemap.ts';
 import type { Finding, Source } from './check.ts';
 import type { JsonInventory, JsonReference } from './inventory-json.ts';
@@ -98,7 +98,7 @@ async function main() {
   // The destination inventory is always merged, even when --file supplies the incoming targets.
   let existingInventory: JsonInventory | undefined;
   if (values.output) {
-    try { existingInventory = (await readInventoryJson(production, values.output)).inventory; }
+    try { existingInventory = await readInventoryJsonLenient(production, values.output); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
   // An inventory saved from automatic discovery keeps explicit #top anchor semantics when reloaded.

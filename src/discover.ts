@@ -70,7 +70,9 @@ export function links(markdown: string, site: URL, {mdx = false} = {}) {
   function add(raw: string | undefined, line: number) {
     if (!raw || !URL.canParse(raw)) return;
     const url = new URL(raw);
-    if (url.origin === site.origin && !url.username && !url.password) found.push({url, line});
+    // blob: and similar URLs share the production origin but cannot become origin-relative targets.
+    if (url.protocol === site.protocol && url.origin === site.origin && !url.username && !url.password)
+      found.push({url, line});
   }
   for (const n of nodes(root)) {
     if (!n.position) continue;

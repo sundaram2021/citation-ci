@@ -169,6 +169,33 @@ test('rejects invalid scopes, missing tokens and authentication failures', async
   await assert.rejects(discoverExternal(site, options('acme'), async () => new Response('{}', {status: 401})), /401/);
 });
 
+test('rethrows authentication and permission failures from file workers', async () => {
+  const commitsForbidden = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') return search([item('acme/docs', 'README.md')]);
+    return new Response('{}', {status: 401});
+  };
+  await assert.rejects(discoverExternal(site, options('acme'), commitsForbidden), /401/);
+  const contentsForbidden = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') return search([item('acme/docs', 'README.md')]);
+    if (url.pathname.endsWith('/commits/HEAD')) return Response.json({sha: commit});
+    return new Response('{}', {status: 403});
+  };
+  await assert.rejects(discoverExternal(site, options('acme'), contentsForbidden), /403/);
+});
+
+test('ignores blob links that cannot become origin-relative targets', async () => {
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') return search([item('acme/docs', 'README.md')]);
+    if (url.pathname.endsWith('/commits/HEAD')) return Response.json({sha: commit});
+    return file(`[Blob](blob:https://docs.test/123)\n[Guide](https://docs.test/guide)\n`);
+  };
+  const result = await discoverExternal(site, options('acme'), get);
+  assert.deepEqual([...result.references.keys()], ['https://docs.test/guide']);
+});
+
 test('skips unsupported entries, foreign repositories and changed files', async () => {
   const get = async input => {
     const url = new URL(input);
