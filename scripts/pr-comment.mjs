@@ -6,6 +6,17 @@ function html(value) {
   return value.slice(0, 400).replace(/[\r\n]/g, ' ').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
+function label(source) {
+  return source.repo + '/' + source.path + (source.line ? ':' + source.line : '');
+}
+
+function referenceLinks(sources) {
+  if (!sources?.length) return '';
+  const links = sources.slice(0, 3).map(source => source.permalink.length <= 512 ?
+    '<a href="' + source.permalink.replaceAll('"', '&quot;') + '">' + html(label(source)) + '</a>' : html(label(source)));
+  return '<br>References: ' + links.join(', ') + (sources.length > 3 ? ' and ' + (sources.length - 3) + ' more' : '');
+}
+
 export async function publish(env, event, report, request = fetch) {
   const {pull_request: pr} = event;
   if (!pr || pr.head.repo?.full_name !== env.GITHUB_REPOSITORY) return;
@@ -37,7 +48,7 @@ export async function publish(env, event, report, request = fetch) {
   const lines = [marker, '### Citation CI', '', report ? html(report.summary) : 'Comparison incomplete. See the workflow run for the error.'];
   for (const row of report?.findings ?? []) {
     lines.push('', '<p><b>' + html(row.verdict) + '</b> <code>' + html(row.path) + '</code><br>Production: ' +
-      html(row.production) + '<br>Preview: ' + html(row.preview) + '</p>');
+      html(row.production) + '<br>Preview: ' + html(row.preview) + referenceLinks(row.sources) + '</p>');
   }
   const run = env.GITHUB_SERVER_URL + '/' + env.GITHUB_REPOSITORY + '/actions/runs/' + env.GITHUB_RUN_ID;
   lines.push('', '[Full workflow results](' + run + ') · Commit `' + pr.head.sha.slice(0, 7) + '`');

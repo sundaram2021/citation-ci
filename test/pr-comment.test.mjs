@@ -55,3 +55,27 @@ test('fork events skip GitHub API calls', async () => {
   await publish(env, {pull_request:{...pr,head:{...pr.head,repo:{full_name:'fork/docs'}}}}, broken,
     () => assert.fail('unexpected request'));
 });
+
+test('renders bounded, escaped external references', async () => {
+  const sources = Array.from({length: 5}, (_, index) => ({
+    repo: 'acme/docs', commit: 'd'.repeat(40), path: 'guide.md', line: index + 1,
+    permalink: `https://github.com/acme/docs/blob/${'d'.repeat(40)}/guide.md#L${index + 1}`}));
+  sources.push({...sources[0], permalink: 'https://github.com/acme/docs/blob/' + 'd'.repeat(40) + '/' + 'x'.repeat(600)});
+  const comments = [];
+  async function api(url, options) {
+    const path = new URL(url);
+    if (options.method === 'GET') {
+      if (path.pathname.endsWith('/pulls/7')) return Response.json({head: {sha: pr.head.sha}});
+      return Response.json(comments);
+    }
+    comments.push({id: 1, user: {login: 'github-actions[bot]'}, body: JSON.parse(options.body).body});
+    return Response.json({});
+  }
+  await publish(env, {pull_request: pr}, {summary: '1 checked', findings: [{verdict: 'regression', path: '/guide',
+    production: 'HTTP 200', preview: 'missing HTML anchor', sources}]}, api);
+  const body = comments.at(-1).body;
+  assert.match(body, /References: <a href="https:\/\/github.com\/acme\/docs\/blob\/d{40}\/guide.md#L1">acme\/docs\/guide.md:1<\/a>/);
+  assert.match(body, /and 3 more/);
+  assert.doesNotMatch(body, /x{600}/);
+  assert.equal((body.match(/<a href=/g) ?? []).length, 3);
+});

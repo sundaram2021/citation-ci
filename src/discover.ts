@@ -70,7 +70,9 @@ export function links(markdown: string, site: URL, {mdx = false} = {}) {
   function add(raw: string | undefined, line: number) {
     if (!raw || !URL.canParse(raw)) return;
     const url = new URL(raw);
-    if (url.origin === site.origin && !url.username && !url.password) found.push({url, line});
+    // blob: and similar URLs share the production origin but cannot become origin-relative targets.
+    if (url.protocol === site.protocol && url.origin === site.origin && !url.username && !url.password)
+      found.push({url, line});
   }
   for (const n of nodes(root)) {
     if (!n.position) continue;
@@ -88,6 +90,10 @@ export function links(markdown: string, site: URL, {mdx = false} = {}) {
     }
   }
   return found;
+}
+
+export function isMarkdownPath(path: string) {
+  return /(?:\.md(?:own|x)?$|\.mkd$|\.markdown$|(?:^|\/)readme$)/i.test(path);
 }
 
 type Entry = {type: string; mode: string; path: string; sha: string; size: number};
@@ -108,7 +114,6 @@ export async function discover(site: URL, repo: string, prefix = '', get = fetch
   // Resolve the default branch once. All subsequent reads use immutable object IDs.
   const commit = await api('commits/HEAD');
   if (![commit.sha, commit.commit?.tree?.sha].every(s => typeof s === 'string' && /^[a-f0-9]{40}$/.test(s))) throw new Error('Invalid GitHub commit');
-  const markdown = /(?:\.md(?:own|x)?$|\.mkd$|\.markdown$|(?:^|\/)readme$)/i;
   // Walk one tree per path component; a scoped scan never lists the rest of the repository.
   let treeSha = commit.commit.tree.sha;
   let files: Entry[] | undefined;
@@ -117,13 +122,13 @@ export async function discover(site: URL, repo: string, prefix = '', get = fetch
     const match = dir.tree?.find((e: Entry)=>e.path===part);
     if (!match || dir.truncated) throw new Error(`Cannot resolve source path ${prefix}`);
     if (match.type==='tree') treeSha = match.sha;
-    else if (match.type==='blob' && match.mode.startsWith('100') && i===parts.length-1 && markdown.test(prefix)) files=[{...match,path:prefix}];
+    else if (match.type==='blob' && match.mode.startsWith('100') && i===parts.length-1 && isMarkdownPath(prefix)) files=[{...match,path:prefix}];
     else throw new Error(`Expected a Markdown file or directory: ${prefix}`);
   }
   if (!files) {
     const tree = await api(`git/trees/${treeSha}?recursive=1`);
     if (tree.truncated || !Array.isArray(tree.tree)) throw new Error('Incomplete GitHub tree; narrow --source-path or use --file');
-    files = (tree.tree as Entry[]).filter(e => e.type === 'blob' && e.mode.startsWith('100') && markdown.test(e.path))
+    files = (tree.tree as Entry[]).filter(e => e.type === 'blob' && e.mode.startsWith('100') && isMarkdownPath(e.path))
       .map(e=>({...e,path:prefix ? `${prefix}/${e.path}` : e.path}));
   }
   if (files.length > 300 || files.some(f => f.size > 1024*1024) || files.reduce((n,f)=>n+f.size,0)>16*1024*1024)
@@ -160,6 +165,6 @@ export async function discover(site: URL, repo: string, prefix = '', get = fetch
   }
   await Promise.all(Array.from({length:Math.min(files.length,4)},worker));
   if (!entries.size) throw new Error(`No published Markdown links matched ${site.origin} in ${repo} at ${commit.sha}`);
-  for (const item of entries.values()) item.sources!.sort((a,b)=>a.path.localeCompare(b.path)||a.line-b.line);
+  for (const item of entries.values()) item.sources!.sort((a,b)=>a.path.localeCompare(b.path)||(a.line ?? 0)-(b.line ?? 0));
   return [...entries.values()].sort((a,b)=>b.count-a.count||a.url.href.localeCompare(b.url.href));
 }

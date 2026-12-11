@@ -1,0 +1,70 @@
+name: Refresh external citation inventory
+# Scheduled refresh of a JSON citation inventory. The inventory is never pushed to a
+# protected branch: the job opens (or updates) a pull request instead.
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: refresh-citation-inventory
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Seed the pending refresh inventory
+        env:
+          BRANCH: citation-inventory-refresh
+        run: |
+          # A previous refresh PR may hold references that the current search misses; start from its inventory.
+          if git fetch --depth=1 origin "$BRANCH" 2>/dev/null; then
+            if git show "FETCH_HEAD:citation-inventory.json" > citation-inventory.json; then
+              echo "Seeded citation-inventory.json from origin/$BRANCH"
+            fi
+          fi
+      - name: Refresh citations from production discovery and GitHub code search
+        id: refresh
+        uses: sundaram2021/citation-ci@v1 # Replace with a full commit SHA from main for strict pinning
+        with:
+          production: ${{ vars.DOCS_PRODUCTION_ORIGIN }}
+          auto-discover: 'true'
+          discovery-mode: sitemap
+          external-discovery: github
+          github-org: ${{ vars.CITATION_GITHUB_ORG }}
+          github-max-results: '200'
+          github-max-requests: '50'
+          source-token: ${{ secrets.CITATION_SEARCH_TOKEN }}
+          inventory-output: citation-inventory.json
+      - name: Open or update the refresh pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: citation-inventory-refresh
+          INVENTORY: ${{ steps.refresh.outputs.inventory-file }}
+        run: |
+          git switch -c "$BRANCH"
+          git add "$INVENTORY"
+          if git diff --cached --quiet -- "$INVENTORY"; then
+            echo "Inventory is unchanged."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'Refresh external citation inventory'
+          git push --force origin "$BRANCH"
+          existing=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url')
+          if [[ -n "$existing" ]]; then
+            echo "Updated $existing"
+          else
+            gh pr create --base "${{ github.event.repository.default_branch }}" --head "$BRANCH" \
+              --title 'Refresh external citation inventory' \
+              --body 'Scheduled refresh of the verified external citation inventory. Review the reference and coverage changes, then merge.'
+          fi

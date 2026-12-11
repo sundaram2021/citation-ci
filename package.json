@@ -10,6 +10,7 @@
   },
   "scripts": {
     "check": "node src/cli.ts",
+    "discover": "node src/cli.ts",
     "test": "node --test test/*.test.mjs",
     "demo": "node examples/demo.mjs",
     "typecheck": "tsc",

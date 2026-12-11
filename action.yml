@@ -12,7 +12,7 @@ inputs:
     description: Preview origin for this exact revision, instead of Vercel discovery
     required: false
   file:
-    description: CSV or newline-delimited inventory in the caller workspace
+    description: CSV, newline-delimited, or JSON inventory in the caller workspace
     required: false
   source-repo:
     description: GitHub owner/repo whose default branch publishes links (instead of file)
@@ -56,6 +56,24 @@ inputs:
   discovery-timeout:
     description: Overall sitemap and crawl discovery deadline in milliseconds
     default: '300000'
+  external-discovery:
+    description: 'External citation provider to search for links to production: github, or empty to disable'
+    default: ''
+  github-org:
+    description: GitHub organization to search for links to the production origin
+    required: false
+  github-repo:
+    description: GitHub owner/repo to search for links to the production origin
+    required: false
+  github-max-results:
+    description: Maximum GitHub code search files to consider, from 1 to 1000
+    default: '200'
+  github-max-requests:
+    description: Maximum GitHub API requests during external discovery, from 1 to 2000
+    default: '50'
+  inventory-output:
+    description: Write a versioned JSON inventory with verified references to this file in the caller workspace
+    required: false
   vercel-project:
     description: Vercel project ID for preview discovery
     required: false
@@ -90,6 +108,9 @@ outputs:
   discovery-complete:
     description: Whether automatic discovery completed within its configured scope
     value: ${{ steps.compare.outputs.discovery-complete }}
+  inventory-file:
+    description: Path of the written JSON inventory, when inventory-output is set
+    value: ${{ inputs.inventory-output }}
 runs:
   using: composite
   steps:
@@ -120,6 +141,12 @@ runs:
         DISCOVERY_CONCURRENCY: ${{ inputs.concurrency }}
         REQUEST_TIMEOUT: ${{ inputs.request-timeout }}
         DISCOVERY_TIMEOUT: ${{ inputs.discovery-timeout }}
+        EXTERNAL_DISCOVERY: ${{ inputs.external-discovery }}
+        GITHUB_ORG: ${{ inputs.github-org }}
+        GITHUB_REPO: ${{ inputs.github-repo }}
+        GITHUB_MAX_RESULTS: ${{ inputs.github-max-results }}
+        GITHUB_MAX_REQUESTS: ${{ inputs.github-max-requests }}
+        INVENTORY_OUTPUT: ${{ inputs.inventory-output }}
         VERCEL_AUTOMATION_BYPASS_SECRET: ${{ inputs.vercel-protection-bypass }}
         VERCEL_PROJECT: ${{ inputs.vercel-project }}
         VERCEL_TEAM_ID: ${{ inputs.vercel-team }}
@@ -137,6 +164,12 @@ runs:
           while IFS= read -r pattern; do [[ -n "$pattern" ]] && args+=(--exclude-path "$pattern"); done <<< "$EXCLUDE_PATHS"
         fi
         if [[ -n "$VERCEL_PROJECT" ]]; then args+=(--vercel-project "$VERCEL_PROJECT"); fi
+        if [[ -n "$GITHUB_ORG" ]]; then args+=(--github-org "$GITHUB_ORG"); fi
+        if [[ -n "$GITHUB_REPO" ]]; then args+=(--github-repo "$GITHUB_REPO"); fi
+        if [[ -n "$EXTERNAL_DISCOVERY" ]]; then
+          args+=(--external-discovery "$EXTERNAL_DISCOVERY" --github-max-results "$GITHUB_MAX_RESULTS" --github-max-requests "$GITHUB_MAX_REQUESTS")
+        fi
+        if [[ -n "$INVENTORY_OUTPUT" ]]; then args+=(--output "$INVENTORY_OUTPUT"); fi
         if [[ -n "$COMMIT_SHA" ]]; then args+=(--commit "$COMMIT_SHA"); fi
         if [[ -n "$PARENT_MOVES" ]]; then args+=(--parent-moves "$PARENT_MOVES"); fi
         if [[ -n "$ERROR_PAGE_MARKER" ]]; then args+=(--error-page-marker "$ERROR_PAGE_MARKER"); fi

@@ -3,7 +3,8 @@ import { parse } from 'parse5';
 import type { DefaultTreeAdapterTypes } from 'parse5';
 
 export type Finding = { state: 'ok' | 'broken' | 'unknown'; detail: string };
-export type Source = { repo: string; commit: string; path: string; line: number; permalink: string };
+export type Source = { repo: string; commit: string; path: string; line?: number; permalink: string;
+  provider?: 'github'; verifiedAt?: string };
 export type Citation = { url: URL; count: number; engines: Set<string>; sources?: Source[] };
 
 export const MAX_ANCHOR_ID_LENGTH = 2048;
