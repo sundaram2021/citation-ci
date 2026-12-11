@@ -21,6 +21,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
+      - name: Seed the pending refresh inventory
+        env:
+          BRANCH: citation-inventory-refresh
+        run: |
+          # A previous refresh PR may hold references that the current search misses; start from its inventory.
+          if git fetch --depth=1 origin "$BRANCH" 2>/dev/null; then
+            if git show "FETCH_HEAD:citation-inventory.json" > citation-inventory.json; then
+              echo "Seeded citation-inventory.json from origin/$BRANCH"
+            fi
+          fi
       - name: Refresh citations from production discovery and GitHub code search
         id: refresh
         uses: sundaram2021/citation-ci@v1 # Replace with a full commit SHA from main for strict pinning

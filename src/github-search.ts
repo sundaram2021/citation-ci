@@ -148,6 +148,7 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
   const candidates = new Map<string, Candidate>();
   const host = site.hostname;
   let truncated = false;
+  let matchedTotal = 0;
   try {
   search: for (const scope of scopes) {
     for (let page = 1; ; page++) {
@@ -167,10 +168,7 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
         throw new Error('Invalid GitHub search response');
       if (body.incomplete_results) partial('GitHub search reported incomplete results');
       const total = body.total_count as number;
-      if (total > maxResults) {
-        truncated = true;
-        partial(`GitHub search matched ${total} files; only the first ${maxResults} were considered`);
-      }
+      matchedTotal = Math.max(matchedTotal, total);
       const items = body.items as unknown[];
       for (const raw of items) {
         if (candidates.size >= maxResults) { truncated = true; break; }
@@ -204,6 +202,9 @@ export async function discoverExternal(site: URL, options: GitHubDiscoveryOption
     // A transient search failure keeps candidates from earlier pages and scopes verifiable.
     else partial(`GitHub search stopped early: ${message}`);
   }
+  // Non-Markdown matches do not consume the file cap, so only the fixed 1,000-result index bound is inherently partial.
+  if (matchedTotal > MAX_SEARCH_RESULTS)
+    partial(`GitHub search matched ${matchedTotal} files; only the first ${MAX_SEARCH_RESULTS} were considered`);
   if (truncated)
     partial(`GitHub search reached the ${maxResults}-file limit; additional matches were not considered`);
   if (!candidates.size) return { references: new Map(), coverage, warnings: warnings.get(), scopes, stats };

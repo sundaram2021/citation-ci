@@ -11,7 +11,7 @@ const commit = 'd'.repeat(40);
 const blob = 'e'.repeat(40);
 
 async function startProduction({robots = 200, robotsBody = 'User-agent: *\nAllow: /\n', topAnchor = false,
-  extraBody = '<p>Extra</p>'} = {}) {
+  extraBody = '<p>Extra</p>', sitemapPath = '/guide', corridor = false} = {}) {
   const requests = [];
   const server = createServer((request, response) => {
     const path = new URL(request.url, 'http://127.0.0.1').pathname;
@@ -22,9 +22,13 @@ async function startProduction({robots = 200, robotsBody = 'User-agent: *\nAllow
     }
     if (path === '/sitemap.xml') {
       response.writeHead(200, {'content-type': 'application/xml'});
-      response.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/guide</loc></url></urlset>`);
+      response.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}${sitemapPath}</loc></url></urlset>`);
       return;
     }
+    if (corridor && path === '/docs/guide') { response.writeHead(301, {location: '/docs'}); response.end(); return; }
+    if (corridor && path === '/docs') { response.writeHead(302, {location: '/docs/real'}); response.end(); return; }
+    if (path === '/docs/real') { response.writeHead(200, {'content-type': 'text/html'});
+      response.end('<h2 id="keys">Keys</h2>'); return; }
     if (path === '/guide') { response.writeHead(200, {'content-type': 'text/html'});
       response.end(`${topAnchor ? '<div id="top"></div>' : ''}<h2 id="keys">Keys</h2><span id="legacy">Legacy</span>`); return; }
     if (path === '/extra') { response.writeHead(200, {'content-type': 'text/html'}); response.end(extraBody); return; }
@@ -35,7 +39,7 @@ async function startProduction({robots = 200, robotsBody = 'User-agent: *\nAllow
   return {origin, requests, close: () => new Promise(resolve => server.close(resolve))};
 }
 
-function transport(origin, {items, unauthorized, extraFragments = false, links} = {}) {
+function transport(origin, {items, unauthorized, extraFragments = false, links, previewOrigin} = {}) {
   const readme = (links ?? [
     `[Keys](${origin}/guide#keys)`,
     `[Keys again](${origin}/guide#keys)`,
@@ -51,6 +55,7 @@ function transport(origin, {items, unauthorized, extraFragments = false, links} 
     const url = new URL(input);
     const auth = new Headers(opts.headers).get('authorization');
     if (url.origin === '${origin}') return realFetch(input, opts);
+    ${previewOrigin ? `if (url.origin === '${previewOrigin}') return realFetch(input, opts);` : ''}
     if (url.hostname === 'api.github.com') {
       if (${unauthorized ? 'true' : 'false'}) return new Response('{}', {status: 401});
       if (auth !== 'Bearer g') throw new Error('missing GitHub token');
@@ -393,6 +398,48 @@ test('robots-disallowed external targets are never saved', async t => {
   assert.ok(inventory.targets.every(target => !target.url.startsWith('/extra')));
 });
 
+test('refresh drops retained external targets newly disallowed by robots.txt', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-robots-retained-'));
+  const production = await startProduction({robotsBody: 'User-agent: *\nDisallow: /extra\n'});
+  t.after(async () => { await production.close(); await rm(dir, {recursive: true, force: true}); });
+  const inventoryFile = join(dir, 'inventory.json');
+  const reference = path => ({provider: 'github', repository: 'acme/docs', commit, path, line: 1,
+    permalink: `https://github.com/acme/docs/blob/${commit}/${path}#L1`, verifiedAt: '2026-12-10T00:00:00.000Z'});
+  await writeFile(inventoryFile, JSON.stringify({
+    schemaVersion: 1, productionOrigin: production.origin + '/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'sitemap', coverage: 'complete'},
+      github: {coverage: 'complete', verifiedAt: '2026-12-10T00:00:00.000Z', scopes: ['org:acme']}},
+    targets: [{url: '/extra', discoverySources: ['github'], references: [reference('README.md')]}]
+  }));
+  const result = await run(dir, transport(production.origin, {links: [`[Keys](${production.origin}/guide#keys)`]}),
+    production.origin, ['--output', inventoryFile, '--json']);
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.external.warnings.some(warning => /retained external target\(s\) disallowed/.test(warning)));
+  const inventory = parseInventoryJson(await readFile(inventoryFile, 'utf8'), new URL(production.origin));
+  assert.ok(inventory.targets.every(target => target.url !== '/extra'));
+});
+
+test('external baselines follow redirects through in-scope ancestor corridors', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-corridor-'));
+  const production = await startProduction({sitemapPath: '/docs/real', corridor: true});
+  const preview = await startProduction({sitemapPath: '/docs/real', corridor: true});
+  t.after(async () => { await production.close(); await preview.close(); await rm(dir, {recursive: true, force: true}); });
+  const result = await spawnCli(['--import', 'data:text/javascript;base64,' +
+    Buffer.from(transport(production.origin, {links: [`[Keys](${production.origin}/docs/guide#keys)`],
+      previewOrigin: preview.origin})).toString('base64'),
+    'src/cli.ts', '--production', production.origin, '--preview', preview.origin, '--auto-discover',
+    '--discovery-mode', 'sitemap', '--external-discovery', 'github', '--github-org', 'acme',
+    '--include-path', '/docs/*', '--json'],
+    {...process.env, GH_SOURCE_TOKEN: 'g', GITHUB_OUTPUT: join(dir, 'output')});
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  const guide = report.rows.find(row => row.path === '/docs/guide#keys');
+  assert.equal(guide.verdict, 'pass');
+  assert.ok(production.requests.includes('/docs'));
+  assert.ok(production.requests.includes('/docs/real'));
+});
+
 test('merges references when distinct URLs share a relative target', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'external-relative-target-'));
   const production = await startProduction();
@@ -476,12 +523,40 @@ test('re-exporting a JSON inventory preserves its saved discovery metadata', asy
     scopes: ['org:acme']});
 });
 
+test('merged truncation downgrades saved coverage and discovery completeness', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'external-merge-truncation-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const inventory = prefix => ({
+    schemaVersion: 1, productionOrigin: 'https://docs.test/', generatedAt: '2026-12-10T00:00:00.000Z',
+    discovery: {production: {method: 'file', coverage: 'complete'},
+      github: {coverage: 'complete', verifiedAt: '2026-12-10T00:00:00.000Z', scopes: ['org:acme']}},
+    targets: [{url: '/guide', discoverySources: ['github'], references: Array.from({length: 60}, (_, index) => ({
+      provider: 'github', repository: 'acme/docs', commit, path: `${prefix}${index}.md`,
+      permalink: `https://github.com/acme/docs/blob/${commit}/${prefix}${index}.md`,
+      verifiedAt: '2026-12-10T00:00:00.000Z'
+    }))}]
+  });
+  const input = join(dir, 'input.json'), output = join(dir, 'output.json');
+  await writeFile(input, JSON.stringify(inventory('a')));
+  await writeFile(output, JSON.stringify(inventory('b')));
+  const result = await spawnCli(['src/cli.ts', '--production', 'https://docs.test', '--file', input,
+    '--output', output, '--json'], {...process.env, GITHUB_OUTPUT: join(dir, 'gh-output')});
+  assert.equal(result.status, 0, result.stderr);
+  const merged = parseInventoryJson(await readFile(output, 'utf8'), new URL('https://docs.test'));
+  assert.equal(merged.discovery.github.coverage, 'partial');
+  assert.equal(merged.discovery.production.coverage, 'partial');
+  assert.match(await readFile(join(dir, 'gh-output'), 'utf8'), /discovery-complete=false/);
+  assert.match(JSON.parse(result.stdout).summary, /saved inventory coverage partial/);
+});
+
 test('refresh workflow example never pushes to a protected branch directly', async () => {
   const yaml = await readFile('examples/workflows/refresh-inventory.yml', 'utf8');
   assert.match(yaml, /^on:\n  schedule:/m);
   assert.match(yaml, /workflow_dispatch:/);
   assert.match(yaml, /permissions:\n  contents: write\n  pull-requests: write/);
   assert.ok(yaml.includes('inventory-output: citation-inventory.json'));
+  assert.ok(yaml.includes('git fetch --depth=1 origin "$BRANCH"'));
+  assert.ok(yaml.includes('FETCH_HEAD:citation-inventory.json'));
   assert.ok(yaml.includes('gh pr create'));
   assert.doesNotMatch(yaml, /git push origin (main|master)/);
   const action = await readFile('action.yml', 'utf8');

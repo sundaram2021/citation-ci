@@ -219,6 +219,20 @@ async function main() {
   let robotsDeadlineExhausted = 0;
   const externalRobotsPolicy = autoDiscovery?.robots.state === 'available' && autoDiscovery.robots.text !== undefined ?
     parseRobots(autoDiscovery.robots.text, undefined, discoveryDeadline) : undefined;
+  // Robots rules apply whenever automatic discovery produced a readable robots.txt; otherwise they are unknown.
+  const externalRobots = (url: URL): 'allowed' | 'denied' | 'deadline' => {
+    if (!autoDiscovery || autoDiscovery.robots.state === 'missing') return 'allowed';
+    if (!externalRobotsPolicy) return 'denied';
+    const decision = robotsAllows(url, externalRobotsPolicy, discoveryDeadline);
+    return decision === undefined ? 'deadline' : decision ? 'allowed' : 'denied';
+  };
+  // Retained inventory targets must satisfy the same path and robots rules as fresh external references.
+  const retainedTargetAllowed = (url: URL) => {
+    if (!pathInCrawlScope(url.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) return false;
+    const robots = externalRobots(url);
+    if (robots === 'deadline') robotsDeadlineExhausted++;
+    return robots === 'allowed';
+  };
   if (external) {
     try {
       externalDiscovery = await discoverExternal(production, {
@@ -250,17 +264,13 @@ async function main() {
         filteredExternal++;
         continue;
       }
-      if (autoDiscovery) {
-        // Robots-disallowed external targets are never saved or fetched; unreadable robots fails closed.
-        let allowed = false;
-        if (autoDiscovery.robots.state === 'missing') allowed = true;
-        else if (externalRobotsPolicy) {
-          const decision = robotsAllows(url, externalRobotsPolicy, discoveryDeadline);
-          // An expired deadline is not a robots denial; it must fail closed and mark coverage partial.
-          if (decision === undefined) robotsDeadlineExhausted++;
-          else allowed = decision;
-        }
-        if (!allowed) { robotsFiltered++; continue; }
+      // Robots-disallowed external targets are never saved or fetched; unreadable robots fails closed.
+      const robots = externalRobots(url);
+      if (robots !== 'allowed') {
+        // An expired deadline is not a robots denial; it must fail closed and mark coverage partial.
+        if (robots === 'deadline') robotsDeadlineExhausted++;
+        else robotsFiltered++;
+        continue;
       }
       const list = byUrl.get(href);
       if (list) {
@@ -282,11 +292,6 @@ async function main() {
   }
   if (filteredExternal) externalWarnings.push(`${filteredExternal} external target(s) outside the configured include/exclude paths were ignored`);
   if (robotsFiltered) externalWarnings.push(`${robotsFiltered} external target(s) disallowed by robots.txt were ignored`);
-  if (robotsDeadlineExhausted && autoDiscovery) {
-    autoDiscovery.coverage = 'partial';
-    if (autoDiscovery.warnings.length < 50)
-      autoDiscovery.warnings.push('external target robots evaluation exceeded the discovery deadline');
-  }
   if (sensitiveTargets.size) externalWarnings.push(`${sensitiveTargets.size} target(s) with sensitive query parameters were excluded from the inventory`);
   // A refresh must still compare retained inventory targets that current discovery no longer finds.
   if (preview && existingInventory) {
@@ -295,7 +300,7 @@ async function main() {
     for (const target of existingInventory.targets) {
       const url = new URL(target.url, production);
       if (known.has(url.href) || isSensitiveTarget(url)) continue;
-      if (!pathInCrawlScope(url.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) continue;
+      if (!retainedTargetAllowed(url)) continue;
       citations.push({ url, count: 1, engines: new Set(['inventory']), sources: target.references.map(referenceSource) });
       if (target.references.length) externalReferences.set(relativeTarget(url), target.references);
       known.add(url.href);
@@ -329,7 +334,8 @@ async function main() {
         }
         return false;
       }
-      if (!pathInCrawlScope(target.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).eligible) return false;
+      // Redirect hops may pass through in-scope ancestor corridors, matching sitemap and crawl discovery.
+      if (!pathInCrawlScope(target.pathname, includePaths, includeMatchers, excludeMatchers, crawlSeedPaths).traversable) return false;
       if (robotsBlocked.has(target.href)) return false;
       if (!robotsAllow(target)) return false;
       if (discoveryBudget.remaining-- <= 0) {
@@ -408,12 +414,92 @@ async function main() {
   rows.sort((a,b)=>rank[a.verdict]-rank[b.verdict] || b.count-a.count);
   const regressions = rows.filter(row => row.verdict === 'regression').length;
   const unknown = rows.filter(row => row.verdict === 'inconclusive').length;
+  // A comparison-only run may legitimately find no references; only inventory generation refuses to write nothing.
+  if (values.output && externalDiscovery && externalDiscovery.stats.references === 0 &&
+      !existingInventory?.discovery.github && !loadedDiscovery?.github)
+    throw new Error('GitHub external discovery verified no references; refusing to generate an empty inventory');
+  let truncatedReferences = 0;
+  let inventoryTruncated = false;
+  if (values.output) {
+    const references = new Map<string, JsonReference[]>();
+    const now = new Date().toISOString();
+    for (const citation of citations) {
+      if (isSensitiveTarget(citation.url)) continue;
+      const items = (citation.sources ?? []).filter(source => source.repo && source.commit).map(source => ({
+        provider: 'github' as const, repository: source.repo, commit: source.commit, path: source.path,
+        ...(source.line ? { line: source.line } : {}), permalink: source.permalink, verifiedAt: source.verifiedAt ?? now
+      }));
+      // References from saved or retained targets follow the current path and robots policy.
+      if (!items.length || !retainedTargetAllowed(citation.url)) continue;
+      // Distinct URLs can share a relativeTarget (for example /guide and /guide#); merge their sources.
+      const key = relativeTarget(citation.url);
+      const merged = references.get(key) ?? [];
+      const known = new Set(merged.map(item => item.permalink));
+      for (const item of items) if (!known.has(item.permalink)) merged.push(item);
+      // The inventory schema bounds references per target; keep the deterministic first 100.
+      if (merged.length > 100) truncatedReferences++;
+      references.set(key, merged.slice(0, 100));
+    }
+    if (truncatedReferences)
+      externalWarnings.push(`${truncatedReferences} target(s) had more than 100 references; only the first 100 were stored`);
+    // Re-exporting a saved inventory must not upgrade coverage or drop its saved discovery metadata.
+    const savedProduction = loadedDiscovery?.production;
+    const productionUpdate = autoDiscovery ? { method: autoDiscovery.method, coverage: autoDiscovery.coverage } :
+      savedProduction ? { method: savedProduction.method,
+        coverage: savedProduction.coverage === 'partial' || existingInventory?.discovery.production?.coverage === 'partial' ?
+          'partial' as const : savedProduction.coverage } :
+      existingInventory?.discovery.production ? existingInventory.discovery.production :
+      { method: values.file ? 'file' : 'source', coverage: 'complete' as const };
+    const savedGithub = loadedDiscovery?.github;
+    const githubUpdate = externalDiscovery ? { coverage: externalDiscovery.coverage,
+      verifiedAt: externalDiscovery.stats.references > 0 ? now : existingInventory?.discovery.github?.verifiedAt ?? now,
+      scopes: externalDiscovery.scopes } :
+      savedGithub ? { ...savedGithub,
+        coverage: savedGithub.coverage === 'partial' || existingInventory?.discovery.github?.coverage === 'partial' ?
+          'partial' as const : savedGithub.coverage } : undefined;
+    let retainedFiltered = 0;
+    const mergeBase = existingInventory ? {
+      ...existingInventory,
+      targets: existingInventory.targets.filter(target => {
+        if (!target.references.length && !target.discoverySources.includes('github')) return true;
+        const url = new URL(target.url, production);
+        if (isSensitiveTarget(url) || !retainedTargetAllowed(url)) { retainedFiltered++; return false; }
+        return true;
+      })
+    } : existingInventory;
+    if (retainedFiltered)
+      externalWarnings.push(`${retainedFiltered} retained external target(s) disallowed by current path or robots.txt rules were dropped`);
+    const mergeSources = new Map([...loadedSources].filter(([url, sources]) =>
+      !sources.includes('github') || retainedTargetAllowed(new URL(url, production))));
+    const { inventory, stats } = mergeInventory(mergeBase, production, {
+      production: productionUpdate,
+      ...(githubUpdate ? { github: githubUpdate } : {}),
+      references, productionTargets,
+      ...(mergeSources.size ? { sources: mergeSources } : {})
+    });
+    if (stats.truncatedReferences)
+      externalWarnings.push(`${stats.truncatedReferences} target(s) exceeded 100 stored references after merging`);
+    if (truncatedReferences || stats.truncatedReferences) {
+      inventoryTruncated = true;
+      if (inventory.discovery.github) inventory.discovery.github.coverage = 'partial';
+      if (inventory.discovery.production) inventory.discovery.production.coverage = 'partial';
+      if (externalDiscovery) externalDiscovery.coverage = 'partial';
+      else if (autoDiscovery) autoDiscovery.coverage = 'partial';
+    }
+    await writeInventoryJson(values.output, inventory, production);
+    console.error(`Citation inventory: ${values.output} (${stats.newTargets} new targets, ${stats.existingTargets} retained targets, ${stats.verifiedReferences} verified references, ${stats.retainedReferences} retained references)`);
+  }
+  if (robotsDeadlineExhausted && autoDiscovery) {
+    autoDiscovery.coverage = 'partial';
+    if (autoDiscovery.warnings.length < 50)
+      autoDiscovery.warnings.push('external target robots evaluation exceeded the discovery deadline');
+  }
   const externalSummary = externalDiscovery ? `; external github: ${externalDiscovery.stats.references} verified references in ${externalDiscovery.stats.files} files across ${externalDiscovery.stats.repositories} repositories (${externalDiscovery.coverage} coverage)` : '';
   // Coverage from the input file or the retained output inventory stays relevant unless fresh discovery supersedes it.
   const savedComplete = (autoDiscovery || !existingInventory?.discovery.production ||
       existingInventory.discovery.production.coverage === 'complete') &&
     (externalDiscovery || !existingInventory?.discovery.github ||
-      existingInventory.discovery.github.coverage === 'complete');
+      existingInventory.discovery.github.coverage === 'complete') && !inventoryTruncated;
   const loadedComplete = (!loadedDiscovery?.production || loadedDiscovery.production.coverage === 'complete') &&
     (!loadedDiscovery?.github || loadedDiscovery.github.coverage === 'complete') && savedComplete;
   const summary = (preview ? rows.length + ' checked, ' + regressions + ' new regression' + (regressions === 1 ? '' : 's') + ', ' + unknown + ' inconclusive' +
@@ -482,66 +568,8 @@ async function main() {
     const findings = rows.filter(row => row.verdict === 'regression' || row.verdict === 'inconclusive');
     await writeFile(process.env.CITATION_COMMENT_FILE, JSON.stringify({summary, findings: findings.slice(0, 5)}));
   }
-  // A comparison-only run may legitimately find no references; only inventory generation refuses to write nothing.
-  if (values.output && externalDiscovery && externalDiscovery.stats.references === 0 &&
-      !existingInventory?.discovery.github && !loadedDiscovery?.github)
-    throw new Error('GitHub external discovery verified no references; refusing to generate an empty inventory');
-  let truncatedReferences = 0;
-  if (values.output) {
-    const references = new Map<string, JsonReference[]>();
-    const now = new Date().toISOString();
-    for (const citation of citations) {
-      if (isSensitiveTarget(citation.url)) continue;
-      const items = (citation.sources ?? []).filter(source => source.repo && source.commit).map(source => ({
-        provider: 'github' as const, repository: source.repo, commit: source.commit, path: source.path,
-        ...(source.line ? { line: source.line } : {}), permalink: source.permalink, verifiedAt: source.verifiedAt ?? now
-      }));
-      if (items.length) {
-        // Distinct URLs can share a relativeTarget (for example /guide and /guide#); merge their sources.
-        const key = relativeTarget(citation.url);
-        const merged = references.get(key) ?? [];
-        const known = new Set(merged.map(item => item.permalink));
-        for (const item of items) if (!known.has(item.permalink)) merged.push(item);
-        // The inventory schema bounds references per target; keep the deterministic first 100.
-        if (merged.length > 100) truncatedReferences++;
-        references.set(key, merged.slice(0, 100));
-      }
-    }
-    if (truncatedReferences) {
-      externalWarnings.push(`${truncatedReferences} target(s) had more than 100 references; only the first 100 were stored`);
-      if (externalDiscovery) externalDiscovery.coverage = 'partial';
-    }
-    // Re-exporting a saved inventory must not upgrade coverage or drop its saved discovery metadata.
-    const savedProduction = loadedDiscovery?.production;
-    const productionUpdate = autoDiscovery ? { method: autoDiscovery.method, coverage: autoDiscovery.coverage } :
-      savedProduction ? { method: savedProduction.method,
-        coverage: savedProduction.coverage === 'partial' || existingInventory?.discovery.production?.coverage === 'partial' ?
-          'partial' as const : savedProduction.coverage } :
-      existingInventory?.discovery.production ? existingInventory.discovery.production :
-      { method: values.file ? 'file' : 'source', coverage: 'complete' as const };
-    const savedGithub = loadedDiscovery?.github;
-    const githubUpdate = externalDiscovery ? { coverage: externalDiscovery.coverage,
-      verifiedAt: externalDiscovery.stats.references > 0 ? now : existingInventory?.discovery.github?.verifiedAt ?? now,
-      scopes: externalDiscovery.scopes } :
-      savedGithub ? { ...savedGithub,
-        coverage: savedGithub.coverage === 'partial' || existingInventory?.discovery.github?.coverage === 'partial' ?
-          'partial' as const : savedGithub.coverage } : undefined;
-    const { inventory, stats } = mergeInventory(existingInventory, production, {
-      production: productionUpdate,
-      ...(githubUpdate ? { github: githubUpdate } : {}),
-      references, productionTargets,
-      ...(loadedSources.size ? { sources: loadedSources } : {})
-    });
-    if (stats.truncatedReferences) {
-      externalWarnings.push(`${stats.truncatedReferences} target(s) exceeded 100 stored references after merging`);
-      if (externalDiscovery) externalDiscovery.coverage = 'partial';
-      else if (autoDiscovery) autoDiscovery.coverage = 'partial';
-    }
-    await writeInventoryJson(values.output, inventory, production);
-    console.error(`Citation inventory: ${values.output} (${stats.newTargets} new targets, ${stats.existingTargets} retained targets, ${stats.verifiedReferences} verified references, ${stats.retainedReferences} retained references)`);
-  }
   const discoveryComplete = (!autoDiscovery || autoDiscovery.coverage === 'complete') &&
-    (!externalDiscovery || externalDiscovery.coverage === 'complete') && loadedComplete;
+    (!externalDiscovery || externalDiscovery.coverage === 'complete') && loadedComplete && !inventoryTruncated;
   const comparisonComplete = !preview || inspectedComparisonGroups > 0;
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,
     `comparison-complete=${comparisonComplete}\ndiscovery-complete=${discoveryComplete}\n`);

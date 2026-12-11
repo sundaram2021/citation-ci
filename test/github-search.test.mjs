@@ -58,7 +58,7 @@ test('searches by hostname phrase and verifies parsed links', async () => {
   assert.equal(requests.length, 3);
 });
 
-test('reports partial coverage for incomplete results and capped totals', async () => {
+test('reports partial coverage for incomplete results', async () => {
   const get = async input => {
     const url = new URL(input);
     if (url.pathname === '/search/code') return search([item('acme/docs', 'README.md')], {incomplete_results: true, total_count: 400});
@@ -68,7 +68,40 @@ test('reports partial coverage for incomplete results and capped totals', async 
   const result = await discoverExternal(site, {...options('acme'), maxResults: 100}, get);
   assert.equal(result.coverage, 'partial');
   assert.ok(result.warnings.some(warning => /incomplete/.test(warning)));
-  assert.ok(result.warnings.some(warning => /400/.test(warning)));
+});
+
+test('stays complete when non-Markdown matches are paginated past the file cap', async () => {
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') {
+      const page = Number(url.searchParams.get('page'));
+      const items = Array.from({length: 100}, (_, index) => item('acme/docs', `doc${page}-${index}.txt`));
+      if (page === 1) items[0] = item('acme/docs', 'README.md');
+      return search(items, {total_count: 400});
+    }
+    if (url.pathname.endsWith('/commits/HEAD')) return Response.json({sha: commit});
+    return file('[Guide](https://docs.test/guide)');
+  };
+  const result = await discoverExternal(site, {...options('acme'), maxResults: 100, maxRequests: 300}, get);
+  assert.equal(result.coverage, 'complete');
+  assert.equal(result.stats.searchRequests, 4);
+  assert.equal(result.stats.files, 1);
+  assert.equal(result.warnings.length, 0);
+});
+
+test('reports partial coverage when the search index exceeds 1000 matches', async () => {
+  const get = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/search/code') {
+      const page = Number(url.searchParams.get('page'));
+      return search(Array.from({length: 100}, (_, index) => item('acme/docs', `doc${page}-${index}.txt`)), {total_count: 1500});
+    }
+    throw new Error('unexpected request');
+  };
+  const result = await discoverExternal(site, {...options('acme'), maxRequests: 300}, get);
+  assert.equal(result.coverage, 'partial');
+  assert.equal(result.stats.searchRequests, 10);
+  assert.ok(result.warnings.some(warning => /1500 files/.test(warning)));
 });
 
 test('paginates until a short page and deduplicates candidate files', async () => {
